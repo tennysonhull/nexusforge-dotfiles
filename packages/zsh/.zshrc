@@ -1,5 +1,8 @@
 # ── User executables ──────────────────────────────
 
+# Keep PATH free of duplicates (nested shells, re-sourcing, mise).
+typeset -U path PATH
+
 export PATH="$HOME/.local/bin:$PATH"
 
 # ── Default editor ────────────────────────────────
@@ -45,6 +48,10 @@ fi
 # Initialize Starship
 if command -v starship >/dev/null 2>&1; then
     eval "$(starship init zsh)"
+
+    # The Nexus theme has no right_format; skip the extra
+    # `starship prompt --right` process on every prompt.
+    RPROMPT=''
 
     # Context-sensitive transient prompt
     if [[ -r "${XDG_CONFIG_HOME:-$HOME/.config}/zsh/transient-prompt.zsh" ]]; then
