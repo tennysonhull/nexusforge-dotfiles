@@ -1,0 +1,18 @@
+# Nexus dotfiles
+#
+# Generated files (starship-{zsh,bash,powershell}.toml, nexus/identity.sh)
+# are written to $HOME, never to this repository; they are intentionally NOT
+# ignored here so that an accidental write into a package shows up in
+# `git status`.
+
+# Local backups
+.pre-stow/
+
+# Editor and OS clutter
+*.swp
+*~
+.DS_Store
+
+# Python bytecode (tests)
+__pycache__/
+*.pyc

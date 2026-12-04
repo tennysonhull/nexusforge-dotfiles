@@ -1,0 +1,172 @@
+
+# ╭ NEXUS — MICRO FRAME
+# ▣ ❯
+#
+# Version 1.1
+# Palette: Tokyo Night
+# Font: FiraCode Nerd Font Mono
+
+"$schema" = "https://starship.rs/config-schema.json"
+
+add_newline = false
+palette = "nexus"
+scan_timeout = 30
+command_timeout = 500
+
+# ── PROMPT LAYOUT ─────────────────────────
+
+format = """
+[╭ ](muted)\
+$username\
+$hostname\
+$directory\
+$git_branch\
+$git_commit\
+$git_status\
+$git_state\
+$fill\
+$nix_shell\
+$rust\
+$dotnet\
+$nodejs\
+$python\
+$php\
+$cmd_duration\
+$line_break\
+$character"""
+
+# ── TOKYO NIGHT PALETTE ───────────────────
+
+[palettes.nexus]
+accent = "#7dcfff"
+indicator = "#7dcfff"
+ice = "#7dcfff"
+blue = "#7aa2f7"
+violet = "#bb9af7"
+amber = "#e0af68"
+orange = "#ff9e64"
+green = "#9ece6a"
+red = "#f7768e"
+teal = "#73daca"
+muted = "#565f89"
+fg = "#c0caf5"
+secondary = "#a9b1d6"
+
+# ── USER AND HOST ─────────────────────────
+
+[username]
+show_always = false
+style_user = "secondary"
+style_root = "bold red"
+format = "[$user]($style) "
+
+[hostname]
+ssh_only = true
+ssh_symbol = ""
+trim_at = "."
+style = "bold accent"
+format = "[$hostname]($style) [·](muted) "
+
+# ── WORKING DIRECTORY ─────────────────────
+
+[directory]
+style = "bold blue"
+truncation_length = 3
+truncation_symbol = "…/"
+truncate_to_repo = false
+read_only = " ro"
+read_only_style = "red"
+format = "[$path]($style)[$read_only]($read_only_style) "
+
+# ── GIT BRANCH ────────────────────────────
+
+[git_branch]
+symbol = " "
+style = "violet"
+truncation_length = 24
+truncation_symbol = "…"
+format = "[$symbol$branch]($style) "
+
+[git_commit]
+commit_hash_length = 7
+only_detached = true
+style = "violet"
+format = '[@$hash]($style) '
+
+# ── GIT STATUS ────────────────────────────
+
+[git_status]
+style = "amber"
+format = '([$all_status$ahead_behind]($style) )'
+
+conflicted = '!${count}'
+ahead = '↑${count}'
+behind = '↓${count}'
+diverged = '↑${ahead_count}↓${behind_count}'
+untracked = '?${count}'
+stashed = '*${count}'
+modified = '~${count}'
+staged = '+${count}'
+renamed = '»${count}'
+deleted = '-${count}'
+
+[git_state]
+style = "bold red"
+format = '[$state( $progress_current/$progress_total)]($style) '
+
+# ── INFORMATION LINE ALIGNMENT ────────────
+
+[fill]
+symbol = " "
+
+# ── DEVELOPMENT ENVIRONMENTS ──────────────
+
+[nix_shell]
+style = "ice"
+format = "[nix]($style) "
+
+[rust]
+style = "orange"
+version_format = '${major}.${minor}'
+format = "[rs $version]($style) "
+
+[dotnet]
+style = "violet"
+version_format = '${major}.${minor}'
+format = "[.NET $version]($style) "
+
+[nodejs]
+style = "green"
+version_format = '${major}.${minor}'
+format = "[node $version]($style) "
+
+[python]
+style = "amber"
+version_format = '${major}.${minor}'
+format = "[py $version( $virtualenv)]($style) "
+
+[php]
+style = "violet"
+version_format = '${major}.${minor}'
+format = "[php $version]($style) "
+
+# ── COMMAND DURATION ──────────────────────
+
+[cmd_duration]
+min_time = 2000
+show_milliseconds = false
+style = "amber"
+format = "[$duration]($style)"
+
+# ── INPUT LINE ────────────────────────────
+
+[character]
+format = '$symbol '
+
+success_symbol = '[▣](bold indicator) [❯](bold accent)'
+error_symbol = '[▣](bold indicator) [❯](bold red)'
+
+vimcmd_symbol = '[▣](bold indicator) [❮](bold accent)'
+vimcmd_replace_one_symbol = '[▣](bold indicator) [❮](bold violet)'
+vimcmd_replace_symbol = '[▣](bold indicator) [❮](bold violet)'
+vimcmd_visual_symbol = '[▣](bold indicator) [❮](bold amber)'
