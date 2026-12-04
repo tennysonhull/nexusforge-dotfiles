@@ -6,8 +6,10 @@
 #   - the Stow packages of this repository (configuration deployment),
 #   - the tools declared in packages/*/.config/mise/conf.d/nexus-*.local.toml,
 #     pinned by packages/mise/.config/mise/mise.local.lock,
-#   - the generated prompt identity files.
-# Nothing else. See README.md.
+#   - the generated prompt identity files,
+#   - on operator hosts, the approved editor plugin versions in lazy-lock.json
+#     (Lazy.nvim itself only ever writes a machine-local working copy).
+# Nothing else. See README.md. `nexus update` lives in lib/update.bash.
 #
 # The whole program lives in functions and runs from the last line, so the
 # file is fully parsed before anything executes: `sync --pull` may replace
@@ -15,7 +17,7 @@
 
 set -uo pipefail
 
-NEXUS_VERSION="0.1.0"
+NEXUS_VERSION="0.2.0"
 
 # Oldest mise this program was validated with. It relies on `mise lock`,
 # `install --locked`, `.local.toml` lockfile separation and the column layout
@@ -41,13 +43,35 @@ IDENTITY_FILE="$STATE_HOME/nexus/identity.sh"
 MISE_INSTALLS="${MISE_DATA_DIR:-$DATA_HOME/mise}/installs"
 MISE_SHIMS="${MISE_DATA_DIR:-$DATA_HOME/mise}/shims"
 
-KNOWN_CAPABILITIES="common"
+NVIM_LOCK_REL="packages/nvim/.config/nvim/lazy-lock.json"
+NVIM_LOCK="$REPO/$NVIM_LOCK_REL"
+LAZY_DIR="$DATA_HOME/nvim/lazy"
+# The copy of the plugin lockfile Lazy.nvim reads and writes (lua/config/lazy.lua
+# points it there). The repository file above is the approved state and is
+# written by `nexus update editor` only.
+NVIM_WORK_LOCK="$STATE_HOME/nvim/lazy-lock.json"
+EDITOR_LOG="$STATE_HOME/nexus/editor.log"
+EDITOR_FLOCK="$STATE_HOME/nexus/editor.lock"      # held while an editor operation runs
+EDITOR_PENDING="$STATE_HOME/nexus/editor.pending" # exists until that operation is verified
 
-# Stow packages that make up a capability.
+KNOWN_CAPABILITIES="common operator"
+
+# Stow packages that make up a capability. Every host has `common`;
+# `operator` adds the editor, Git and tmux configuration and their tools.
 capability_packages() {
   case "$1" in
   common) printf '%s\n' shell starship zsh mise nexus ;;
+  operator) printf '%s\n' mise-operator nvim git tmux ;;
   *) return 1 ;;
+  esac
+}
+
+# apt packages a capability needs. Keep in step with bootstrap.sh, which
+# installs them; the CLI only reports what is missing.
+capability_apt() {
+  case "$1" in
+  common) printf '%s\n' git stow zsh ca-certificates ;;
+  operator) printf '%s\n' build-essential tmux ncdu ;;
   esac
 }
 
@@ -105,6 +129,15 @@ tilde() { # shorten $HOME to ~ for display
 
 plural() { # count singular -> "1 tool" / "3 tools"
   if [[ "$1" -eq 1 ]]; then printf '%s %s' "$1" "$2"; else printf '%s %ss' "$1" "$2"; fi
+}
+
+# One private temporary directory per run, removed on every exit path
+# (bash also runs the EXIT trap when a signal ends the program).
+NEXUS_TMP=""
+make_tmp() {
+  [[ -n "$NEXUS_TMP" ]] && return 0
+  NEXUS_TMP="$(mktemp -d)" || die "cannot create a temporary directory"
+  trap '[[ -n "$NEXUS_TMP" ]] && rm -rf "$NEXUS_TMP"' EXIT
 }
 
 # ── Host configuration (parsed, never sourced) ────────────────────────
@@ -206,6 +239,8 @@ host_help() {
     "Each key may appear once. Identities are listed by: sh $(tilde "$APPLY")" >&2
 }
 
+has_capability() { [[ " ${HOST_CAPABILITIES[*]} " == *" $1 "* ]]; }
+
 PACKAGES=()
 
 load_packages() {
@@ -245,8 +280,9 @@ detect_platform() {
 #
 # The inventory comes from the fragment files in this repository, not from
 # whatever currently wins mise's precedence. A fragment may contain only
-# comments, one [tools] header and  name = "version"  lines; versions must
-# start with a digit, so `latest` is rejected.
+# comments, one [tools] section of  name = "version"  lines (versions must
+# start with a digit, so `latest` is rejected) and, optionally, a [tool_alias]
+# section of  name = "aqua:owner/repo"  lines that keeps a tool on aqua.
 
 TOOLS=()                # active on this host, in declaration order
 declare -A TOOL_REQUEST # tool -> declared version family
@@ -255,12 +291,19 @@ ALL_DECLARED=" "        # every tool declared by any capability in the repo
 INVENTORY_ERROR=""
 
 read_fragment() { # file active(0|1)
-  local file="$1" active="$2" line n=0 in_tools=0 name
+  local file="$1" active="$2" line n=0 in_tools=0 seen_tools=0 in_alias=0 name
   while IFS= read -r line || [[ -n "$line" ]]; do
     n=$((n + 1))
     [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]] && continue
-    if [[ "$line" =~ ^\[tools\][[:space:]]*$ ]]; then
-      in_tools=1
+    if [[ "$line" =~ ^\[tools\][[:space:]]*$ && "$seen_tools" -eq 0 ]]; then
+      in_tools=1 seen_tools=1 in_alias=0
+      continue
+    fi
+    if [[ "$line" =~ ^\[tool_alias\][[:space:]]*$ ]]; then
+      in_alias=1 in_tools=0
+      continue
+    fi
+    if [[ "$in_alias" -eq 1 && "$line" =~ ^[a-z0-9][a-z0-9_-]*[[:space:]]*=[[:space:]]*\"aqua:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\"[[:space:]]*(#.*)?$ ]]; then
       continue
     fi
     if [[ "$in_tools" -eq 1 && "$line" =~ ^([a-z0-9][a-z0-9_-]*)[[:space:]]*=[[:space:]]*\"([0-9][0-9A-Za-z.+-]*)\"[[:space:]]*(#.*)?$ ]]; then
@@ -280,7 +323,7 @@ read_fragment() { # file active(0|1)
     INVENTORY_ERROR="${file##*/} line $n is not a plain  name = \"version\"  entry"
     return 1
   done <"$file"
-  if [[ "$in_tools" -eq 0 ]]; then
+  if [[ "$seen_tools" -eq 0 ]]; then
     INVENTORY_ERROR="${file##*/} has no [tools] section"
     return 1
   fi
@@ -535,6 +578,350 @@ inspect_tools() {
   load_binaries
 }
 
+# ── System prerequisites of capabilities beyond common ────────────────
+#
+# Native packages are installed by bootstrap.sh or by hand, never by sync.
+# A host that lacks one is synchronized but not ready: sync warns and still
+# succeeds, status and doctor exit 1. Without a way to ask the package
+# manager the answer is `unverified`, never healthy.
+
+PREREQ_WANTED=()
+PREREQ_MISSING=()
+PREREQ_STATE="none" # none | ok | missing | unverified
+
+load_prereqs() {
+  PREREQ_WANTED=() PREREQ_MISSING=() PREREQ_STATE="none"
+  local cap pkg
+  for cap in "${HOST_CAPABILITIES[@]}"; do
+    [[ "$cap" == common ]] && continue # the common floor is checked by doctor_foundation
+    while IFS= read -r pkg; do
+      [[ -n "$pkg" ]] && PREREQ_WANTED+=("$pkg")
+    done < <(capability_apt "$cap")
+  done
+  [[ "${#PREREQ_WANTED[@]}" -gt 0 ]] || return 0
+  if ! type -P dpkg-query >/dev/null; then
+    PREREQ_STATE="unverified"
+    return 0
+  fi
+  PREREQ_STATE="ok"
+  for pkg in "${PREREQ_WANTED[@]}"; do
+    dpkg-query -W -f='${db:Status-Abbrev}' "$pkg" 2>/dev/null | grep -q '^ii' || PREREQ_MISSING+=("$pkg")
+  done
+  [[ "${#PREREQ_MISSING[@]}" -eq 0 ]] || PREREQ_STATE="missing"
+}
+
+report_prereqs() { # warn | fail
+  case "$PREREQ_STATE" in
+  missing)
+    "$1" "system packages are not installed: ${PREREQ_MISSING[*]}"
+    detail "install (needs root; Nexus never does this itself): sudo apt-get install --no-upgrade ${PREREQ_MISSING[*]}"
+    ;;
+  unverified)
+    "$1" "system packages not verified: dpkg-query is not available (wanted: ${PREREQ_WANTED[*]})"
+    ;;
+  esac
+}
+
+# ── Editor plugins (operator): lazy-lock.json against what is checked out ─
+#
+# Two lockfiles are kept apart:
+#   approved  $NVIM_LOCK in the repository. Nexus reads it; only
+#             `nexus update editor` writes it, by one atomic rename.
+#   working   $NVIM_WORK_LOCK, machine-local. Lazy.nvim reads and rewrites it
+#             freely (it truncates it between the rounds of a first install).
+# The state is judged by comparing the plugin checkouts with the approved
+# file, without starting Neovim, so nothing Lazy.nvim does to its working
+# copy, and no interruption, can change what counts as approved.
+
+ED_PLUGINS=()
+# shellcheck disable=SC2034  # ED_BRANCH is read by lib/update.bash
+declare -A ED_COMMIT ED_BRANCH
+ED_OFF=()      # plugins missing or not at their locked commit
+ED_UNLOCKED=() # plugin checkouts the approved lockfile does not list
+ED_STATE=""    # ok | nolock | missing | differs
+ED_WORK=""     # same | differs | missing: the working lockfile against the approved one
+ED_TEXT=""
+
+load_editor() {
+  ED_PLUGINS=() ED_COMMIT=() ED_BRANCH=() ED_OFF=() ED_UNLOCKED=() ED_STATE="ok" ED_WORK="" ED_TEXT=""
+  local line name head dir
+  if [[ ! -r "$NVIM_LOCK" ]]; then
+    ED_STATE="nolock" ED_TEXT="plugin lockfile is missing: $(tilde "$NVIM_LOCK")"
+    return 1
+  fi
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^[[:space:]]*\"([^\"]+)\":[[:space:]]*\{[[:space:]]*\"branch\":[[:space:]]*\"([^\"]+)\",[[:space:]]*\"commit\":[[:space:]]*\"([0-9a-f]+)\" ]]; then
+      name="${BASH_REMATCH[1]}"
+      ED_PLUGINS+=("$name")
+      # shellcheck disable=SC2034
+      ED_BRANCH[$name]="${BASH_REMATCH[2]}"
+      ED_COMMIT[$name]="${BASH_REMATCH[3]}"
+    fi
+  done <"$NVIM_LOCK"
+  if [[ "${#ED_PLUGINS[@]}" -eq 0 ]]; then
+    ED_STATE="nolock" ED_TEXT="plugin lockfile lists no plugins: $(tilde "$NVIM_LOCK")"
+    return 1
+  fi
+  for name in "${ED_PLUGINS[@]}"; do
+    head=""
+    [[ -d "$LAZY_DIR/$name/.git" ]] && head="$(git -C "$LAZY_DIR/$name" rev-parse HEAD 2>/dev/null || true)"
+    [[ "$head" == "${ED_COMMIT[$name]}" ]] || ED_OFF+=("$name")
+  done
+  for dir in "$LAZY_DIR"/*/; do
+    name="${dir%/}"
+    name="${name##*/}"
+    [[ -d "$dir.git" && -z "${ED_COMMIT[$name]:-}" ]] && ED_UNLOCKED+=("$name")
+  done
+  if [[ ! -e "$NVIM_WORK_LOCK" ]]; then
+    ED_WORK="missing"
+  elif cmp -s "$NVIM_LOCK" "$NVIM_WORK_LOCK"; then
+    ED_WORK="same"
+  else
+    ED_WORK="differs"
+  fi
+  if [[ "${#ED_OFF[@]}" -eq 0 ]]; then
+    ED_TEXT="$(plural "${#ED_PLUGINS[@]}" plugin) at locked commits"
+  elif [[ ! -d "$LAZY_DIR" ]]; then
+    ED_STATE="missing" ED_TEXT="plugins are not installed yet"
+  else
+    ED_STATE="differs"
+    ED_TEXT="${#ED_OFF[@]} of $(plural "${#ED_PLUGINS[@]}" plugin) not at the locked commit"
+  fi
+  return 0
+}
+
+# An editor operation (restore or update) holds a lock for its duration and
+# leaves a marker until its result has been verified. A marker without a
+# lock holder is an operation that was interrupted, however it ended: the
+# marker is a plain file, so it survives SIGKILL and power loss. The marker
+# also names the Neovim process, so a Neovim orphaned by a killed nexus
+# still counts as "running" until it ends. (Neovim does not inherit the
+# lock: compilers it leaves behind would hold it long after it finished.)
+ED_PENDING=""      # "" | running | interrupted
+ED_PENDING_WHAT="" # restore | update
+ED_PENDING_WHEN=""
+EDITOR_FD=""
+EDITOR_ERR=2 # the terminal's stderr: Neovim runs with stderr sent to the log
+EDITOR_CHILD=""
+
+editor_pending() {
+  ED_PENDING="" ED_PENDING_WHAT="" ED_PENDING_WHEN=""
+  [[ -e "$EDITOR_PENDING" ]] || return 0
+  local pid="" line
+  {
+    IFS= read -r ED_PENDING_WHAT
+    IFS= read -r ED_PENDING_WHEN
+    while IFS= read -r line; do pid="$line"; done # the Neovim started last
+  } <"$EDITOR_PENDING" 2>/dev/null || true
+  [[ "$ED_PENDING_WHAT" == update ]] || ED_PENDING_WHAT="restore"
+  ED_PENDING="interrupted"
+  if [[ -r "$EDITOR_FLOCK" ]] && type -P flock >/dev/null && ! flock -n -s "$EDITOR_FLOCK" true 2>/dev/null; then
+    ED_PENDING="running"
+  elif [[ "$pid" =~ ^[0-9]+$ ]] && grep -qa 'nvim' "/proc/$pid/cmdline" 2>/dev/null; then
+    ED_PENDING="running"
+  fi
+}
+
+pending_text() {
+  printf 'an editor %s%s did not finish (interrupted or failed)' "$ED_PENDING_WHAT" "${ED_PENDING_WHEN:+ started $ED_PENDING_WHEN}"
+}
+
+# Returns 2 when another editor operation holds the lock, 1 when the lock or
+# the marker cannot be established. Nothing has been changed in either case.
+editor_begin() { # restore | update
+  type -P flock >/dev/null || return 1
+  mkdir -p "${EDITOR_FLOCK%/*}" || return 1
+  exec {EDITOR_FD}>>"$EDITOR_FLOCK" || return 1
+  if ! flock -n "$EDITOR_FD"; then
+    exec {EDITOR_FD}>&-
+    return 2
+  fi
+  if ! printf '%s\n%s\n' "$1" "$(date '+%Y-%m-%d %H:%M')" >"$EDITOR_PENDING"; then
+    exec {EDITOR_FD}>&-
+    return 1
+  fi
+  exec {EDITOR_ERR}>&2
+  trap 'editor_signal 1' HUP
+  trap 'editor_signal 2' INT
+  trap 'editor_signal 15' TERM
+}
+
+# Only after the result was verified: the marker goes, then the lock.
+editor_end() {
+  rm -f "$EDITOR_PENDING"
+  exec {EDITOR_FD}>&-
+  exec {EDITOR_ERR}>&-
+  EDITOR_FD="" EDITOR_ERR=2
+  trap - HUP INT TERM
+}
+
+# shellcheck disable=SC2329  # invoked by the traps set in editor_begin
+editor_signal() { # signal number
+  trap '' HUP INT TERM
+  if [[ -n "$EDITOR_CHILD" ]]; then
+    kill -TERM "$EDITOR_CHILD" 2>/dev/null
+    wait "$EDITOR_CHILD" 2>/dev/null
+  fi
+  printf '\nnexus: interrupted during an editor operation. The approved %s was not touched;\nnexus status reports the unfinished operation and nexus sync completes it.\n' "${NVIM_LOCK##*/}" >&"$EDITOR_ERR"
+  exit $((128 + $1))
+}
+
+# PATH with the bin directory of every managed tool first, so Neovim and the
+# programs it starts (git, tree-sitter, cc) are the Workbench ones.
+managed_path() {
+  local tool bin file dirs=""
+  for tool in "${TOOLS[@]}"; do
+    while IFS=$'\t' read -r bin file; do
+      [[ -n "$bin" ]] && dirs+="${file%/*}:"
+    done <<<"${TOOL_BINS[$tool]:-}"
+  done
+  printf '%s%s' "$dirs" "$PATH"
+}
+
+# Neovim runs in the background and is waited for, so a signal reaches the
+# handler above at once instead of after Neovim has finished.
+run_nvim() {
+  local rc
+  (
+    [[ -n "$EDITOR_FD" ]] && exec {EDITOR_FD}>&-
+    [[ "$EDITOR_ERR" -ne 2 ]] && exec {EDITOR_ERR}>&-
+    cd / && PATH="$(managed_path)" exec timeout 900 nvim "$@" </dev/null
+  ) &
+  EDITOR_CHILD=$!
+  [[ -n "$EDITOR_FD" ]] && printf '%s\n' "$EDITOR_CHILD" >>"$EDITOR_PENDING"
+  wait "$EDITOR_CHILD"
+  rc=$?
+  EDITOR_CHILD=""
+  return "$rc"
+}
+
+# Give Lazy.nvim a working lockfile equal to the approved one.
+editor_seed() {
+  cmp -s "$NVIM_LOCK" "$NVIM_WORK_LOCK" && return 0
+  mkdir -p "${NVIM_WORK_LOCK%/*}" &&
+    cp "$NVIM_LOCK" "$NVIM_WORK_LOCK.nexus-new" &&
+    mv -f "$NVIM_WORK_LOCK.nexus-new" "$NVIM_WORK_LOCK"
+}
+
+# Lazy.nvim and LazyVim decide what else is installed. Left to itself, a
+# first start clones Lazy.nvim's `stable` branch, installs LazyVim, and only
+# then learns the other plugins, after it has already cut its lockfile down
+# to what was installed, so they arrive at their newest commits and their
+# code and build steps run before any restore. Putting these two in place
+# with plain git, at their approved commits, makes the first start a single
+# round in which every plugin is checked out from the lockfile.
+editor_bootstrap_url() {
+  case "$1" in
+  lazy.nvim) printf 'https://github.com/folke/lazy.nvim.git' ;;
+  LazyVim) printf 'https://github.com/LazyVim/LazyVim.git' ;;
+  esac
+}
+
+ED_PREPARE_FAILED=""
+
+editor_prepare() {
+  ED_PREPARE_FAILED=""
+  local name url
+  for name in lazy.nvim LazyVim; do
+    [[ -n "${ED_COMMIT[$name]:-}" && ! -e "$LAZY_DIR/$name" ]] || continue
+    url="$(editor_bootstrap_url "$name")"
+    make_tmp
+    rm -rf "${NEXUS_TMP:?}/clone"
+    if mkdir -p "$LAZY_DIR" &&
+      GIT_TERMINAL_PROMPT=0 git clone --quiet --filter=blob:none --no-checkout "$url" "$NEXUS_TMP/clone" &&
+      git -C "$NEXUS_TMP/clone" -c advice.detachedHead=false checkout --quiet "${ED_COMMIT[$name]}" &&
+      mv "$NEXUS_TMP/clone" "$LAZY_DIR/$name"; then
+      continue
+    fi
+    ED_PREPARE_FAILED="$name"
+    return 1
+  done
+}
+
+# Bring every plugin to its approved commit. Neovim is not started unless
+# Lazy.nvim and LazyVim are present at their approved commits. Bounded: three
+# attempts, each from a freshly seeded working lockfile.
+editor_restore() {
+  : >"$EDITOR_LOG"
+  for _ in 1 2 3; do
+    editor_prepare >>"$EDITOR_LOG" 2>&1 || break
+    editor_seed || break
+    run_nvim --headless "+Lazy! restore" +qa >>"$EDITOR_LOG" 2>&1 || true
+    load_editor || break
+    [[ "$ED_STATE" == ok ]] && break
+  done
+  [[ -z "$ED_PREPARE_FAILED" ]] && load_editor || true
+  [[ "$ED_STATE" == ok ]] && editor_seed
+}
+
+# The plugins Lazy.nvim's own parsed specification declares, one per line as
+#   name<TAB>constraint      (constraint: "-", pin, commit, "tag X", "version X")
+# Neovim gets throwaway state and cache directories, so asking changes nothing.
+ED_SPEC=""
+
+editor_spec() {
+  ED_SPEC=""
+  local out
+  make_tmp
+  mkdir -p "$NEXUS_TMP/nvim-state" "$NEXUS_TMP/nvim-cache"
+  out="$(NEXUS_EDITOR_SPEC="$REPO/lib/editor-spec.lua" XDG_STATE_HOME="$NEXUS_TMP/nvim-state" \
+    XDG_CACHE_HOME="$NEXUS_TMP/nvim-cache" run_nvim --headless -i NONE \
+    "+lua dofile(vim.env.NEXUS_EDITOR_SPEC)" +qa 2>/dev/null)" || return 1
+  ED_SPEC="$(sed -n 's/^NEXUS-PLUGIN\t//p' <<<"$out")"
+  [[ -n "$ED_SPEC" ]]
+}
+
+# Why a restore did not reach the approved state, and what to do about each
+# kind of failure. Repeating an unchanged sync only helps the first kind.
+# shellcheck disable=SC2088  # "~" in these messages is display text
+editor_diagnose() {
+  local name dir known=0 absent=() gone=() stuck=() foreign=()
+  if [[ -n "$ED_PREPARE_FAILED" ]]; then
+    fail "$ED_PREPARE_FAILED could not be cloned at its approved commit ${ED_COMMIT[$ED_PREPARE_FAILED]:0:7}, so Neovim was not started"
+    detail "from: $(editor_bootstrap_url "$ED_PREPARE_FAILED")"
+    detail "offline or blocked: fix the connection, then run nexus sync again"
+    detail "commit no longer upstream: approve one that exists (see README: Editor), then run nexus sync"
+    return
+  fi
+  editor_spec && known=1
+  for name in "${ED_OFF[@]}"; do
+    dir="$LAZY_DIR/$name"
+    if [[ ! -d "$dir/.git" ]]; then
+      if [[ "$known" -eq 1 ]] && ! grep -q "^$name"$'\t' <<<"$ED_SPEC"; then
+        foreign+=("$name")
+      else
+        absent+=("$name")
+      fi
+    elif ! git -C "$dir" cat-file -e "${ED_COMMIT[$name]}^{commit}" 2>/dev/null; then
+      gone+=("$name")
+    else
+      stuck+=("$name")
+    fi
+  done
+  if [[ "${#absent[@]}" -gt 0 ]]; then
+    fail "not cloned: ${absent[*]:0:8}"
+    detail "usually the network: check the connection, then run nexus sync again"
+  fi
+  for name in "${gone[@]}"; do
+    fail "$name: the approved commit ${ED_COMMIT[$name]:0:7} could not be fetched from $(git -C "$LAZY_DIR/$name" remote get-url origin 2>/dev/null || printf 'its remote')"
+  done
+  if [[ "${#gone[@]}" -gt 0 ]]; then
+    detail "check once by hand: git -C ~/.local/share/nvim/lazy/<plugin> fetch origin"
+    detail "if the commit is gone upstream (rewritten history), running sync again cannot help:"
+    detail "approve a commit that exists, by nexus update editor on a host whose editor is healthy,"
+    detail "or by editing the entry in $NVIM_LOCK_REL; commit that, then run nexus sync"
+  fi
+  if [[ "${#foreign[@]}" -gt 0 ]]; then
+    fail "in the lockfile but declared by no plugin spec, so Lazy.nvim never installs it: ${foreign[*]}"
+    detail "remove the entry from $NVIM_LOCK_REL, or restore the spec that declared it, then run nexus sync"
+  fi
+  if [[ "${#stuck[@]}" -gt 0 ]]; then
+    fail "fetched but not checked out at the approved commit: ${stuck[*]:0:8}"
+    detail "local changes in a plugin directory block the checkout: git -C ~/.local/share/nvim/lazy/<plugin> status"
+  fi
+  detail "Neovim's output: $(tilde "$EDITOR_LOG") · the approved lockfile was not modified"
+}
+
 # ── Stow ──────────────────────────────────────────────────────────────
 
 STOW_STATE=""     # ok | conflicts | missing | error
@@ -660,10 +1047,11 @@ load_repo() {
 }
 
 # clean | modified | untracked
-lock_git_state() {
-  if ! git -C "$REPO" ls-files --error-unmatch -- "$LOCK_REL" >/dev/null 2>&1; then
+lock_git_state() { # [path relative to the repository; default: the mise lockfile]
+  local rel="${1:-$LOCK_REL}"
+  if ! git -C "$REPO" ls-files --error-unmatch -- "$rel" >/dev/null 2>&1; then
     printf untracked
-  elif ! git -C "$REPO" diff --quiet HEAD -- "$LOCK_REL" 2>/dev/null; then
+  elif ! git -C "$REPO" diff --quiet HEAD -- "$rel" 2>/dev/null; then
     printf modified
   else
     printf clean
@@ -770,7 +1158,7 @@ cmd_status() {
   require_context
   inspect_tools
 
-  local idstate tool mark color attention=0 n_ok=0 n_warn=0 n_fail=0 summary
+  local idstate tool mark color attention=0 not_ready=0 n_ok=0 n_warn=0 n_fail=0 summary
   idstate="$(identity_state)"
   stow_plan || true
 
@@ -808,9 +1196,37 @@ cmd_status() {
   if [[ -n "$EFF_PROBLEM" ]]; then
     field mise "${C_FAIL}$EFF_PROBLEM${C_RESET}"
   fi
+  if has_capability operator; then
+    load_editor || true
+    editor_pending
+    if [[ "$ED_PENDING" == running ]]; then
+      attention=1
+      field editor "${C_WARN}an editor $ED_PENDING_WHAT is still in progress elsewhere${C_RESET} · $ED_TEXT"
+    elif [[ "$ED_PENDING" == interrupted ]]; then
+      attention=1
+      field editor "${C_FAIL}$(pending_text)${C_RESET} · $ED_TEXT · run: nexus sync"
+    elif [[ "$ED_STATE" == ok ]]; then
+      field editor "$ED_TEXT"
+    else
+      attention=1
+      field editor "${C_WARN}$ED_TEXT${C_RESET} · run: nexus sync"
+    fi
+  fi
+  load_prereqs
+  case "$PREREQ_STATE" in
+  ok) field system "$(plural "${#PREREQ_WANTED[@]}" package) installed: ${PREREQ_WANTED[*]}" ;;
+  missing)
+    attention=1 not_ready=1
+    field system "${C_FAIL}not installed: ${PREREQ_MISSING[*]}${C_RESET} · sudo apt-get install --no-upgrade ${PREREQ_MISSING[*]}"
+    ;;
+  unverified)
+    attention=1 not_ready=1
+    field system "${C_FAIL}not verified: dpkg-query is not available${C_RESET} (wanted: ${PREREQ_WANTED[*]})"
+    ;;
+  esac
 
   gap
-  printf '%s│%s %s%-10s %-9s %-9s %-9s %s%s\n' "$C_MUTED" "$C_RESET" "$C_MUTED" \
+  printf '%s│%s %s%-12s %-9s %-9s %-9s %s%s\n' "$C_MUTED" "$C_RESET" "$C_MUTED" \
     tool declared locked resolved state "$C_RESET"
   for tool in "${TOOLS[@]}"; do
     classify_tool "$tool"
@@ -819,7 +1235,7 @@ cmd_status() {
     warn) n_warn=$((n_warn + 1)) mark="!" color="$C_WARN" ;;
     *) n_fail=$((n_fail + 1)) mark="✗" color="$C_FAIL" ;;
     esac
-    printf '%s│%s %-10s %-9s %-9s %-9s %s%s%s %s\n' "$C_MUTED" "$C_RESET" "$tool" \
+    printf '%s│%s %-12s %-9s %-9s %-9s %s%s%s %s\n' "$C_MUTED" "$C_RESET" "$tool" \
       "${TOOL_REQUEST[$tool]}" "${LOCK_VERSION[$tool]:--}" "${EFF_VERSION[$tool]:--}" \
       "$color" "$mark" "$C_RESET" "$TS_TEXT"
   done
@@ -833,6 +1249,7 @@ cmd_status() {
   if [[ "$MISE_ON_PATH" -eq 0 && -z "$EFF_PROBLEM" ]]; then
     summary+=" · mise is not active in this shell, PATH not checked"
   fi
+  [[ "$not_ready" -eq 1 ]] && summary+=" · ${C_FAIL}not ready: system packages${C_RESET}"
   foot_line "$summary"
   [[ "$n_fail" -eq 0 && "$attention" -eq 0 ]]
 }
@@ -863,7 +1280,8 @@ status_inventory() {
   fi
 
   section "System foundation (owner: apt)"
-  for name in git stow zsh ca-certificates mise; do
+  load_prereqs
+  for name in git stow zsh ca-certificates mise "${PREREQ_WANTED[@]}"; do
     version="$(dpkg-query -W -f='${Version}' "$name" 2>/dev/null || true)"
     if [[ -n "$version" ]]; then
       note "$name $version"
@@ -898,6 +1316,7 @@ cmd_doctor() {
   doctor_links
   doctor_identity
   doctor_tools
+  has_capability operator && doctor_operator
   doctor_shell
 
   gap
@@ -956,6 +1375,15 @@ doctor_foundation() {
   for path in "${others[@]}"; do
     warn "second mise installation: $(tilde "$path")$(package_owner "$path") · keep one"
   done
+
+  if has_capability operator; then
+    load_prereqs
+    if [[ "$PREREQ_STATE" == ok ]]; then
+      ok "operator system packages: ${PREREQ_WANTED[*]}"
+    else
+      report_prereqs fail
+    fi
+  fi
 }
 
 doctor_repository() {
@@ -1021,6 +1449,14 @@ doctor_links() {
     broken=1
   done < <(broken_links)
   [[ "$broken" -eq 0 ]] && ok "no dangling links into the repository"
+
+  # A capability that was enabled here once and is not now: nothing is removed.
+  for entry in $KNOWN_CAPABILITIES; do
+    has_capability "$entry" && continue
+    [[ -L "$CONFIG_HOME/mise/conf.d/nexus-$entry.local.toml" ]] || continue
+    note "the '$entry' capability is not enabled, but its links are still deployed (never removed automatically)"
+    detail "remove them: (cd / && stow -d $(tilde "$REPO")/packages -t ~ -D $(capability_packages "$entry" | tr '\n' ' '))"
+  done
 }
 
 doctor_identity() {
@@ -1079,6 +1515,60 @@ doctor_tools() {
   note_other_copies ", unused while mise is active" || true
 }
 
+# shellcheck disable=SC2088  # "~" in these messages is display text
+doctor_operator() {
+  section "Editor and operator configuration"
+  load_editor || true
+  editor_pending
+  if [[ "$ED_PENDING" == interrupted ]]; then
+    fail "editor: $(pending_text) · run: nexus sync"
+    detail "the approved lockfile was not touched by it; sync brings the plugins back to it"
+  elif [[ "$ED_PENDING" == running ]]; then
+    warn "editor: an editor $ED_PENDING_WHAT is still in progress elsewhere; the state below is changing"
+  fi
+  if [[ "$ED_STATE" == ok ]]; then
+    ok "editor: $ED_TEXT"
+  else
+    fail "editor: $ED_TEXT · run: nexus sync"
+    [[ "$ED_STATE" == differs ]] && detail "not at the locked commit: ${ED_OFF[*]}"
+  fi
+  if [[ "$ED_STATE" != nolock ]]; then
+    case "$(lock_git_state "$NVIM_LOCK_REL")" in
+    clean) ok "plugin lockfile matches the committed version" ;;
+    untracked) note "plugin lockfile is not committed yet" ;;
+    modified)
+      warn "plugin lockfile differs from the committed version (unexpected unless you ran: nexus update editor)"
+      detail "inspect: git -C $(tilde "$REPO") diff -- $NVIM_LOCK_REL"
+      detail "discard: git -C $(tilde "$REPO") checkout -- $NVIM_LOCK_REL, then run nexus sync"
+      ;;
+    esac
+    if [[ "$ED_STATE" == ok && -z "$ED_PENDING" && "$ED_WORK" != same ]]; then
+      if [[ "$ED_WORK" == missing ]]; then
+        warn "Lazy.nvim's working lockfile does not exist yet · run: nexus sync"
+      else
+        warn "Lazy.nvim's working lockfile differs from the approved one · run: nexus sync"
+      fi
+      detail "plugins are at the approved commits; a plugin installed later inside Neovim could arrive unpinned"
+    fi
+    if [[ "${#ED_UNLOCKED[@]}" -gt 0 ]]; then
+      warn "installed but not in the plugin lockfile, so not pinned: ${ED_UNLOCKED[*]}"
+      detail "approve them: nexus update editor (records every installed plugin), then commit"
+      detail "or remove the plugin spec and ~/.local/share/nvim/lazy/<plugin>"
+    fi
+  fi
+  note "not version-locked: Mason packages, language servers and Tree-sitter parsers (managed inside Neovim)"
+  if [[ -e "$HOME/.tmux.conf" ]] && ! grep -Eq '^[[:space:]]*source(-file)?[[:space:]].*tmux/tmux\.conf' "$HOME/.tmux.conf" 2>/dev/null; then
+    warn "~/.tmux.conf exists, and tmux reads it instead of the shared ~/.config/tmux/tmux.conf"
+    detail "move its contents to ~/.config/tmux/local.conf, or add to it: source-file ~/.config/tmux/tmux.conf"
+  fi
+  if git config --global --get-all include.path 2>/dev/null | grep -Eq '(^|/)git/nexus\.gitconfig$'; then
+    ok "~/.gitconfig includes the shared Git settings"
+  else
+    warn "the shared Git settings are linked but not included from your Git configuration"
+    detail "enable: git config --global --add include.path ~/.config/git/nexus.gitconfig"
+  fi
+}
+
 # Does the file have an uncommented line that sources the hook?
 hook_active() { # rc file, hook file name (regex)
   [[ -f "$1" ]] && grep -Eq "^[[:space:]]*[^#[:space:]].*nexus/$2" "$1"
@@ -1108,9 +1598,17 @@ STEPS_DONE=()
 
 step_done() { STEPS_DONE+=("$1"); }
 
-sync_abort() { # failed-step remaining-steps...
-  local failed="$1"
-  shift
+SYNC_ORDER=(preflight links identity tools)
+
+sync_abort() { # failed-step   (steps after it in SYNC_ORDER are reported as not run)
+  local failed="$1" step after=0
+  local -a rest=()
+  [[ "$failed" == pull ]] && after=1
+  for step in "${SYNC_ORDER[@]}"; do
+    [[ "$after" -eq 1 ]] && rest+=("$step")
+    [[ "$step" == "$failed" ]] && after=1
+  done
+  set -- "${rest[@]}"
   gap
   foot_line "${C_FAIL}sync stopped at: $failed${C_RESET}"
   {
@@ -1162,11 +1660,13 @@ cmd_sync() {
     fi
   fi
   field host "$(host_summary)"
+  has_capability operator && SYNC_ORDER+=(editor)
 
   sync_preflight
   sync_links "$dry"
   sync_identity "$dry"
   sync_tools "$dry"
+  has_capability operator && sync_editor "$dry"
 
   gap
   if [[ "$dry" -eq 1 ]]; then
@@ -1320,6 +1820,11 @@ sync_preflight() {
   done
   [[ "$bad" -eq 0 ]] || sync_abort "preflight" "${rest[@]}"
   ok "$(plural "${#TOOLS[@]}" "declared tool") locked, none overridden: ${TOOLS[*]}"
+  if [[ "$(lock_git_state)" == modified ]]; then
+    warn "lockfile differs from the committed version; syncing to it as it is (inspect: git diff -- $LOCK_REL)"
+  fi
+  load_prereqs
+  report_prereqs warn
 }
 
 sync_links() { # dry
@@ -1446,6 +1951,76 @@ sync_tools() { # dry
   fi
 }
 
+sync_editor() { # dry
+  section "Editor"
+  local count rc
+  if ! load_editor; then
+    fail "$ED_TEXT"
+    sync_abort "editor"
+  fi
+  editor_pending
+  if [[ "$(lock_git_state "$NVIM_LOCK_REL")" == modified ]]; then
+    warn "plugin lockfile differs from the committed version; syncing to it as it is (inspect: git diff -- $NVIM_LOCK_REL)"
+  fi
+  if [[ "$ED_PENDING" == running ]]; then
+    fail "an editor $ED_PENDING_WHAT is still in progress (another nexus, or the Neovim it started); wait for it to finish"
+    sync_abort "editor"
+  fi
+  count="${#ED_OFF[@]}"
+  if [[ "$1" -eq 1 ]]; then
+    [[ "$ED_PENDING" == interrupted ]] && warn "$(pending_text); sync would complete it from the approved lockfile"
+    if [[ "$ED_STATE" != ok ]]; then
+      note "would bring $(plural "$count" plugin) to the locked commit (now: $ED_TEXT)"
+    elif [[ "$ED_WORK" != same ]]; then
+      note "would refresh Lazy.nvim's working lockfile from the approved one"
+      ok "$ED_TEXT"
+    else
+      ok "$ED_TEXT"
+    fi
+    return
+  fi
+  if [[ "$ED_STATE" == ok && -z "$ED_PENDING" && "$ED_WORK" == same ]]; then
+    ok "$ED_TEXT"
+    return
+  fi
+
+  if [[ "$ED_STATE" != ok ]] && ! PATH="$(managed_path)" type -P nvim >/dev/null; then
+    fail "nvim is not available, so plugins cannot be restored"
+    sync_abort "editor"
+  fi
+  editor_begin restore
+  rc=$?
+  if [[ "$rc" -eq 2 ]]; then
+    fail "an editor operation is still in progress (another nexus, or the Neovim it started); wait for it to finish"
+    sync_abort "editor"
+  elif [[ "$rc" -ne 0 ]]; then
+    fail "cannot record the editor operation under $(tilde "${EDITOR_PENDING%/*}") (is flock installed, is the directory writable?)"
+    detail "nothing was changed"
+    sync_abort "editor"
+  fi
+  [[ "$ED_PENDING" == interrupted ]] && note "$(pending_text); completing it from the approved lockfile"
+  load_editor || true # again, now that no other editor operation can be running
+  if [[ "$ED_STATE" != ok ]]; then
+    count="${#ED_OFF[@]}"
+    note "restoring $(plural "$count" plugin) with Lazy.nvim (needs network for commits not yet fetched)"
+    if ! editor_restore; then
+      fail "editor plugins could not be restored: $ED_TEXT"
+      editor_diagnose
+      step_done "editor (partial)"
+      sync_abort "editor"
+    fi
+    ok "restored: $ED_TEXT"
+  elif ! editor_seed; then
+    fail "cannot write Lazy.nvim's working lockfile: $(tilde "$NVIM_WORK_LOCK")"
+    sync_abort "editor"
+  else
+    [[ "$ED_WORK" != same ]] && ok "refreshed Lazy.nvim's working lockfile from the approved one"
+    ok "$ED_TEXT"
+  fi
+  editor_end
+  step_done editor
+}
+
 # ── Help ──────────────────────────────────────────────────────────────
 
 usage() {
@@ -1458,6 +2033,7 @@ Commands:
   status [--all]             Host, repository and managed tool state
   doctor                     Diagnose problems (exit 1 when any are found)
   sync [--dry-run] [--pull]  Reconcile this machine with the repository
+  update ...                 Advance locked versions deliberately (see: nexus update --help)
 
 Options:
   -h, --help                 Show help (also: nexus <command> --help)
@@ -1465,7 +2041,8 @@ Options:
 
 Nexus manages only what this repository declares: its Stow packages, the
 tools in its mise declarations at their locked versions, and the generated
-prompt identity. It never upgrades versions, commits, pushes or deletes.
+prompt identity. Only 'nexus update' advances versions, and nothing ever
+commits, pushes or deletes.
 
 Repository: $(tilde "$REPO")
 EOF
@@ -1484,8 +2061,10 @@ never as healthy.
               PATH, personal mise tools and the apt-owned foundation
 
 Exit status: 0 when everything is in place (warnings allowed), 1 when a tool
-has a problem or could not be verified, links are pending or blocked, or the
-prompt identity is not current.
+has a problem or could not be verified, links are pending or blocked, the
+prompt identity is not current, editor plugins are not at locked commits, an
+editor operation was interrupted, or a system package the enabled
+capabilities need is missing or could not be checked.
 EOF
 }
 
@@ -1512,11 +2091,16 @@ Reconcile this machine with the repository as it is checked out:
   2. links       deploy the Stow packages (existing files are never replaced)
   3. identity    generate the prompt identity from ~/.config/nexus/host
   4. tools       mise install --locked for the declared tools only
+  5. editor      operator hosts: bring Neovim plugins to the commits in
+                 lazy-lock.json (restores; never advances; never writes that
+                 file) and complete an interrupted editor operation
 
 Sync installs exactly the locked versions and never advances them. It is not
 atomic; each step is safe to repeat, and a stopped sync reports what was
 completed. A damaged installation is reported with a repair command and is
-not reinstalled automatically.
+not reinstalled automatically. Missing system packages are a warning here:
+sync never uses sudo, and status and doctor keep reporting the host as not
+ready until they are installed.
 
   -n, --dry-run   Show what would change; change nothing
       --pull      First fast-forward the repository from its upstream branch.
@@ -1538,6 +2122,12 @@ main() {
   status) cmd_status "$@" ;;
   doctor) cmd_doctor "$@" ;;
   sync) cmd_sync "$@" ;;
+  update)
+    locate_repo
+    # shellcheck source=lib/update.bash
+    source "$REPO/lib/update.bash" || die "cannot load $REPO/lib/update.bash"
+    cmd_update "$@"
+    ;;
   -V | --version | version) printf 'nexus %s\n' "$NEXUS_VERSION" ;;
   -h | --help | help) usage ;;
   "")

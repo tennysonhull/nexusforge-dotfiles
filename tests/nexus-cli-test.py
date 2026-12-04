@@ -8,13 +8,18 @@ inspection, damaged installs, lockfile ownership, --pull, bootstrap and shell
 initialization.
 
 The fixture trims the common declaration to three small tools (jq, zoxide,
-fzf) and declares the other five in an *inactive* fixture capability, so the
+fzf), the operator declaration to two (neovim, shfmt), and declares every
+other locked tool in a fixture fragment that no capability enables, so the
 committed lockfile holds entries this host must not install and must not
-remove. The temporary directory has a space in its name on purpose: HOME and
+remove. The fixture's Neovim configuration is a minimal Lazy.nvim setup with
+one small plugin pinned to an old commit, plus two test hooks (count Neovim
+starts; hold a start so it can be interrupted). The interruption of a first
+install is also run once against the real LazyVim configuration, in a second
+throwaway HOME. The temporary directory has a space in its name on purpose: HOME and
 the repository path both contain whitespace throughout.
 
 Usage:
-    python3 tests/nexus-cli-test.py            # full suite (~2 min, downloads ~25 MB)
+    python3 tests/nexus-cli-test.py            # full suite (~6 min, downloads ~60 MB plus the LazyVim plugins)
     python3 tests/nexus-cli-test.py -v         # print command output
     python3 tests/nexus-cli-test.py -k pull    # only tests whose name matches
     python3 tests/nexus-cli-test.py --keep     # keep the temporary directory
@@ -32,10 +37,12 @@ import pty
 import re
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -45,6 +52,14 @@ OPERATOR = "packages/mise-operator/.config/mise/conf.d/nexus-operator.local.toml
 LOCK = "packages/mise/.config/mise/mise.local.lock"
 ACTIVE = ("jq", "zoxide", "fzf")
 N = len(ACTIVE)
+OPERATOR_TOOLS = ("neovim", "shfmt")
+FIXTURE_FRAGMENT = "packages/mise-fixture/.config/mise/conf.d/nexus-fixture.local.toml"
+NVIM = "packages/nvim/.config/nvim"
+NVIM_LOCK = NVIM + "/lazy-lock.json"
+# The fixture plugin, at a commit older than its branch head, and lazy.nvim itself.
+PLUGIN, PLUGIN_OLD = "ts-comments.nvim", "123a9fb12e7229342f807ec9e6de478b1102b041"
+LAZY_OLD = "85c7ff3711b730b4030d03144f6db6375044ae82"
+OLD_RELEASES = "2025-01-01"  # lock cut-off that yields versions an update can advance
 MISE_BIN = shutil.which("mise", path=BASE_PATH) or "mise"
 ESC = "\x1b"
 
@@ -103,6 +118,16 @@ class Fixture:
         wrapper = self.bin / "mise"
         wrapper.write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" >>"$MISE_CALL_LOG"\nexec ' + MISE_BIN + ' "$@"\n')
         wrapper.chmod(0o755)
+        # Operator tests must not depend on which apt packages this machine has.
+        passthrough = '*) exec /usr/bin/dpkg-query "$@";; esac'
+        self.op_path = self.fake_bin("dpkg-query", 'case "$*" in *build-essential|*tmux|*ncdu) printf "ii ";; '
+                                     + passthrough) + ":" + BASE_PATH
+        d = self.root / "fake-no-tmux"
+        d.mkdir()
+        (d / "dpkg-query").write_text('#!/bin/sh\ncase "$*" in *build-essential|*ncdu) printf "ii ";; *tmux) exit 1;; '
+                                      + passthrough + "\n")
+        (d / "dpkg-query").chmod(0o755)
+        self.no_tmux_path = f"{d}:{BASE_PATH}"
 
     def _copy_repo(self):
         files = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], cwd=REPO,
@@ -121,8 +146,43 @@ class Fixture:
         assert len(moved) == 8 - N, moved
         common.write_text("\n".join(kept) + "\n")
         operator = self.repo / OPERATOR
-        operator.parent.mkdir(parents=True)
-        operator.write_text("# Fixture: an inactive capability.\n[tools]\n" + "\n".join(moved) + "\n")
+        op_lines = [l for l in operator.read_text().splitlines() if tool.match(l) and '"aqua:' not in l]
+        op_kept = [l for l in op_lines if tool.match(l).group(1) in OPERATOR_TOOLS]
+        assert len(op_kept) == len(OPERATOR_TOOLS), op_lines
+        operator.write_text('[tool_alias]\nneovim = "aqua:neovim/neovim"\n\n[tools]\n' + "\n".join(op_kept) + "\n")
+        fixture = self.repo / FIXTURE_FRAGMENT
+        fixture.parent.mkdir(parents=True)
+        fixture.write_text("# Fixture: declared, but enabled by no capability.\n[tools]\n"
+                           + "\n".join(moved + [l for l in op_lines if l not in op_kept]) + "\n")
+        nvim = self.repo / NVIM
+        shutil.rmtree(nvim)
+        (nvim / "lua/config").mkdir(parents=True)
+        (nvim / "init.lua").write_text('require("config.lazy")\n')
+        (nvim / "lua/config/lazy.lua").write_text(
+            '-- Test hooks: count every start; hold a start the way a first install\n'
+            '-- holds Neovim, after cutting the working lockfile down as Lazy.nvim does.\n'
+            'if vim.env.NEXUS_TEST_STARTS then\n'
+            '  local f = io.open(vim.env.NEXUS_TEST_STARTS, "a"); f:write(table.concat(vim.v.argv, " ") .. "\\n"); f:close()\n'
+            'end\n'
+            'if vim.env.NEXUS_TEST_HOLD then\n'
+            '  local w = io.open(vim.fn.stdpath("state") .. "/lazy-lock.json", "w"); w:write("{\\n}\\n"); w:close()\n'
+            '  local f = io.open(vim.env.NEXUS_TEST_HOLD, "w"); f:write(tostring(vim.uv.os_getpid())); f:close()\n'
+            '  vim.wait(120000, function() return false end)\n'
+            'end\n'
+            'local lazypath = vim.fn.stdpath("data") .. "/lazy/lazy.nvim"\n'
+            'if not vim.uv.fs_stat(lazypath) then\n'
+            '  vim.fn.system({ "git", "clone", "--filter=blob:none", "--branch=stable",\n'
+            '    "https://github.com/folke/lazy.nvim.git", lazypath })\n'
+            'end\n'
+            'vim.opt.rtp:prepend(lazypath)\n'
+            'require("lazy").setup({\n'
+            '  spec = { { "folke/' + PLUGIN + '", lazy = false } },\n'
+            '  lockfile = vim.fn.stdpath("state") .. "/lazy-lock.json",\n'
+            '  checker = { enabled = false },\n'
+            '})\n')
+        (nvim / "lazy-lock.json").write_text(
+            '{\n  "lazy.nvim": { "branch": "main", "commit": "' + LAZY_OLD + '" },\n'
+            '  "' + PLUGIN + '": { "branch": "main", "commit": "' + PLUGIN_OLD + '" }\n}\n')
         git(self.repo, "init", "-q", "-b", "main")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "fixture")
@@ -164,6 +224,28 @@ class Fixture:
         (d / name).write_text("#!/bin/sh\n" + script + "\n")
         (d / name).chmod(0o755)
         return str(d)
+
+    def popen(self, *args, **extra):
+        """Start nexus in its own process group, so signals can be aimed at it."""
+        return subprocess.Popen([str(self.nexus), *args], cwd=str(self.root), env=self.env(**extra),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+
+    def editor_state(self):
+        d = self.home / ".local/state/nexus"
+        return {"pending": (d / "editor.pending").exists(),
+                "working": (self.home / ".local/state/nvim/lazy-lock.json")}
+
+    def plugin_head(self, name):
+        d = self.home / ".local/share/nvim/lazy" / name
+        return git(d, "rev-parse", "HEAD", check=False).stdout.strip() if d.is_dir() else ""
+
+    def lock_version(self, tool):
+        m = re.search(r'^\[\[tools\.' + re.escape(tool) + r'\]\]\nversion = "([^"]+)"', self.lock.read_text(), re.M)
+        return m.group(1) if m else None
+
+    def lock_block(self, tool):
+        m = re.search(r'^\[\[tools\.' + re.escape(tool) + r'\]\]\n.*?(?=^\[\[tools\.|\Z)', self.lock.read_text(), re.M | re.S)
+        return m.group(0) if m else None
 
     def install_dir(self, tool):
         base = self.home / ".local/share/mise/installs" / tool
@@ -275,7 +357,7 @@ def test_host_config(fx, R):
         "renamed identity": ("identity = factory\ncapabilities = common\n", "skyforge"),
         "unknown key": (good + "colour = red\n", "unknown key"),
         "missing capabilities": ("identity = wsl\n", "capabilities is missing"),
-        "unknown capability": ("identity = wsl\ncapabilities = common operator\n", "not available"),
+        "unknown capability": ("identity = wsl\ncapabilities = common nonesuch\n", "not available"),
         "common not enabled": ("identity = wsl\ncapabilities = \n", "'key = value'"),
         "duplicate identity": ("identity = wsl\nidentity = skyforge\ncapabilities = common\n", "more than once"),
         "duplicate capabilities key": (good + "capabilities = common\n", "more than once"),
@@ -308,7 +390,7 @@ def test_dry_run(fx, R):
             and all(f"would install {t}" in r.stdout for t in ACTIVE)
             and "would generate prompt identity" in r.stdout, r.stdout + r.stderr)
     R.check("dry run does not preview tools of the inactive capability",
-            not re.search(r"would install (starship|eza|bat|fd|ripgrep)", r.stdout), r.stdout)
+            not re.search(r"would install (starship|eza|bat|fd|ripgrep|neovim|shfmt|delta)", r.stdout), r.stdout)
     R.check("dry run changed nothing (HOME, repository, project, installs)",
             fx.snapshot() == before, diff_state(before, fx.snapshot()))
     for cmd in ("status", "doctor"):
@@ -675,16 +757,16 @@ def test_lock_ownership(fx, R):
 def test_lockfile_checks(fx, R):
     """Foreign entries, unexpected mutations and drift are detected, never fixed."""
     original = fx.lock.read_text()
-    fx.lock.write_text(original + '\n[[tools.shellcheck]]\nversion = "0.10.0"\n'
-                       'backend = "aqua:koalaman/shellcheck"\nspecifiers = ["0.10"]\n')
+    fx.lock.write_text(original + '\n[[tools.yq]]\nversion = "4.44.1"\n'
+                       'backend = "aqua:mikefarah/yq"\nspecifiers = ["4.44"]\n')
     d = fx.run("doctor")
     R.show("doctor with foreign lock entry", d.stdout)
     R.check("doctor warns about a foreign lockfile entry",
-            "entries no Nexus declaration asks for: shellcheck" in d.stdout, d.stdout)
+            "entries no Nexus declaration asks for: yq" in d.stdout, d.stdout)
     R.check("doctor warns that the lockfile differs from the committed version",
             "lockfile differs from the committed version" in d.stdout, d.stdout)
     R.check("the foreign entry is left in place (no automatic removal)",
-            "[[tools.shellcheck]]" in fx.lock.read_text())
+            "[[tools.yq]]" in fx.lock.read_text())
     R.check("inactive capability entries are not reported as foreign",
             not re.search(r"asks for:.*(starship|eza|bat)", d.stdout), d.stdout)
     fx.lock.write_text(original)
@@ -716,7 +798,8 @@ def test_inventory_guard(fx, R):
     for name, (text, expect) in cases.items():
         common.write_text(text)
         fx.mise_log.write_text("")
-        results = [fx.run(cmd, PATH=f"{fx.bin}:{BASE_PATH}") for cmd in ("sync", "status", "doctor")]
+        results = [fx.run(*cmd, PATH=f"{fx.bin}:{BASE_PATH}")
+                   for cmd in (("sync",), ("status",), ("doctor",), ("update", "tools"), ("update", "--check"))]
         R.check(f"{name}: every command aborts (exit 1) before calling mise",
                 all(r.returncode == 1 and expect in r.stderr for r in results)
                 and fx.mise_log.read_text() == "",
@@ -802,6 +885,654 @@ def test_shells(fx, R):
             "ALIVE:42:END" in bare, bare[-200:])
 
 
+def test_operator(fx, R):
+    """The operator capability: configuration, tools, prerequisites and editor plugins."""
+    op = {"PATH": fx.op_path}
+    nvim_dir = fx.home / ".config/nvim"
+    fx.write_host("identity = wsl\ncapabilities = common operator\n")
+
+    nvim_dir.mkdir(parents=True)
+    (nvim_dir / "init.lua").write_text("-- my own editor config\n")
+    y = fx.run("sync", **op)
+    R.check("an existing ~/.config/nvim/init.lua blocks the sync at preflight and is preserved",
+            y.returncode == 1 and "init.lua" in y.stdout and "never overwritten" in y.stdout
+            and "Nothing was changed" in y.stderr and "Not run: links identity tools editor" in y.stderr
+            and (nvim_dir / "init.lua").read_text() == "-- my own editor config\n", y.stdout + y.stderr)
+    (nvim_dir / "init.lua").unlink()
+    nvim_dir.rmdir()
+
+    before = fx.snapshot()
+    dry = fx.run("sync", "--dry-run", **op)
+    R.show("operator sync --dry-run", dry.stdout)
+    R.check("dry run previews operator links, tools and editor plugins, and changes nothing",
+            dry.returncode == 0
+            and all(f"would link ~/{p}" in dry.stdout for p in
+                    (".config/nvim/init.lua", ".config/git/nexus.gitconfig", ".config/tmux/tmux.conf",
+                     ".config/mise/conf.d/nexus-operator.local.toml"))
+            and all(f"would install {t}" in dry.stdout for t in OPERATOR_TOOLS)
+            and "would bring 2 plugins to the locked commit" in dry.stdout
+            and fx.snapshot() == before, dry.stdout + str(diff_state(before, fx.snapshot())))
+
+    lock_before, lazy_before = sha(fx.lock), sha(fx.repo / NVIM_LOCK)
+    fx.mise_log.write_text("")
+    y = fx.run("sync", cwd=fx.project, PATH=f"{fx.bin}:{fx.op_path}")
+    R.show("operator sync", y.stdout + y.stderr)
+    R.check("operator sync exits 0", y.returncode == 0, y.stdout + y.stderr)
+    R.check("operator configuration is linked file by file",
+            all((fx.home / p).is_symlink() for p in (".config/nvim/init.lua", ".config/nvim/lazy-lock.json",
+                                                     ".config/git/nexus.gitconfig", ".config/tmux/tmux.conf"))
+            and not nvim_dir.is_symlink())
+    tools = {i.split("/")[0] for i in fx.installs()}
+    R.check("exactly the common and operator tools of this host are installed; both mise lockfile and tree are untouched",
+            tools == set(ACTIVE) | set(OPERATOR_TOOLS) and sha(fx.lock) == lock_before
+            and git(fx.repo, "status", "--porcelain").stdout == "", (tools, git(fx.repo, "status", "--porcelain").stdout))
+    calls = fx.mise_log.read_text().splitlines()
+    installs = [c for c in calls if " install " in c]
+    R.check("the one install is locked, global, and names only this host's tools",
+            all(c.startswith("-C / ") for c in calls) and len(installs) == 1
+            and installs[0].startswith("-C / install --locked ")
+            and sorted(installs[0].split()[4:]) == sorted(ACTIVE + OPERATOR_TOOLS), calls)
+    R.check("editor plugins are installed at the locked commits, not at the newest ones",
+            fx.plugin_head(PLUGIN) == PLUGIN_OLD and fx.plugin_head("lazy.nvim") == LAZY_OLD
+            and sha(fx.repo / NVIM_LOCK) == lazy_before and (nvim_dir / "lazy-lock.json").is_symlink(),
+            (fx.plugin_head(PLUGIN), fx.plugin_head("lazy.nvim")))
+
+    s, d = fx.run("status", **op), fx.run("doctor", **op)
+    R.show("operator status", s.stdout)
+    R.show("operator doctor", d.stdout)
+    total = N + len(OPERATOR_TOOLS)
+    R.check("status lists operator tools and the editor state (exit 0)",
+            s.returncode == 0 and f"{total} managed tools, {total} in sync" in s.stdout
+            and re.search(r"editor\s+2 plugins at locked commits", s.stdout)
+            and re.search(r"neovim\s+0\.12\s+0\.12\.\d+\s+0\.12\.\d+\s+✓", s.stdout), s.stdout + s.stderr)
+    R.check("doctor is healthy, names the operator packages and what is not version-locked",
+            d.returncode == 0 and "operator system packages: build-essential tmux ncdu" in d.stdout
+            and "editor: 2 plugins at locked commits" in d.stdout and "not version-locked: Mason" in d.stdout, d.stdout)
+    R.check("doctor says how to include the shared Git settings while they are not included",
+            "git config --global --add include.path ~/.config/git/nexus.gitconfig" in d.stdout, d.stdout)
+
+    before = fx.snapshot()
+    y = fx.run("sync", **op)
+    R.check("a repeated operator sync changes nothing and does not start Neovim",
+            y.returncode == 0 and "2 plugins at locked commits" in y.stdout and "restoring" not in y.stdout
+            and fx.snapshot() == before, y.stdout + str(diff_state(before, fx.snapshot())))
+
+    plugin = fx.home / ".local/share/nvim/lazy" / PLUGIN
+    git(plugin, "checkout", "-q", "origin/main")
+    moved = fx.plugin_head(PLUGIN)
+    s, d = fx.run("status", **op), fx.run("doctor", **op)
+    y = fx.run("sync", **op)
+    R.check("a plugin moved off its locked commit is a problem for status and doctor (exit 1)",
+            moved != PLUGIN_OLD and s.returncode == 1 and "1 of 2 plugins not at the locked commit" in s.stdout
+            and d.returncode == 1 and "1 of 2 plugins not at the locked commit" in d.stdout and PLUGIN in d.stdout,
+            s.stdout + d.stdout)
+    R.check("sync restores the approved commit and leaves the plugin lockfile byte-identical",
+            y.returncode == 0 and "restored: 2 plugins at locked commits" in y.stdout
+            and fx.plugin_head(PLUGIN) == PLUGIN_OLD and sha(fx.repo / NVIM_LOCK) == lazy_before, y.stdout + y.stderr)
+
+    d, y = fx.run("doctor", PATH=fx.no_tmux_path), fx.run("sync", PATH=fx.no_tmux_path)
+    phrase = "system packages are not installed: tmux"
+    R.check("a missing operator package is a doctor problem with the apt command; sync warns and still completes",
+            d.returncode == 1 and phrase in d.stdout and "sudo apt-get install --no-upgrade tmux" in d.stdout
+            and y.returncode == 0 and phrase in y.stdout and "in sync, 1 warning" in y.stdout, d.stdout + y.stdout)
+    s, healthy = fx.run("status", PATH=fx.no_tmux_path), fx.run("status", **op)
+    R.check("status shows the missing package and is not ready (exit 1), although every tool is in sync",
+            s.returncode == 1 and re.search(r"system\s+not installed: tmux", s.stdout)
+            and "sudo apt-get install --no-upgrade tmux" in s.stdout and f"{total} in sync" in s.stdout
+            and "not ready: system packages" in s.stdout
+            and healthy.returncode == 0 and re.search(r"system\s+3 packages installed: build-essential tmux ncdu", healthy.stdout),
+            s.stdout + healthy.stdout)
+    nodpkg = fx.path_without("dpkg-query")
+    s, d, y = fx.run("status", PATH=nodpkg), fx.run("doctor", PATH=nodpkg), fx.run("sync", PATH=nodpkg)
+    R.check("without dpkg-query the packages are 'not verified', never 'installed': status and doctor exit 1, sync warns",
+            s.returncode == 1 and "not verified: dpkg-query is not available" in s.stdout
+            and d.returncode == 1 and "system packages not verified" in d.stdout and "operator system packages:" not in d.stdout
+            and y.returncode == 0 and "system packages not verified" in y.stdout and "1 warning" in y.stdout,
+            s.stdout + d.stdout + y.stdout)
+
+    managed = ":".join(p for p in fx.mise("bin-paths").stdout.splitlines() if p) + ":" + BASE_PATH
+    r = subprocess.run(["nvim", "--headless", "+lua io.stdout:write('LAZY:' .. vim.fn.exists(':Lazy') .. ':' .. "
+                        "tostring(pcall(require, 'ts-comments')) .. '\\n')", "+qa"],
+                       env=fx.env(PATH=managed), capture_output=True, text=True, cwd=str(fx.root), timeout=120)
+    R.check("managed Neovim starts headless with the linked configuration and loads the plugin without errors",
+            r.returncode == 0 and "LAZY:2:true" in r.stdout and not re.search(r"E\d+:|Error", r.stdout + r.stderr),
+            r.stdout + r.stderr)
+
+    (fx.home / ".gitconfig").write_text("[include]\n\tpath = ~/.config/git/nexus.gitconfig\n[user]\n\tname = Tester\n"
+                                         "[credential]\n\thelper = cache\n")
+    d = fx.run("doctor", **op)
+    genv = fx.env(PATH=fx.path_without("delta"), PAGER="cat")
+    conf = lambda key: subprocess.run(["git", "config", "--get", key], env=genv, capture_output=True, text=True, cwd=str(fx.repo)).stdout.strip()
+    pager = subprocess.run(["sh", "-c", conf("core.pager")], input="a diff\n", env=genv, capture_output=True, text=True)
+    log = subprocess.run(["git", "log", "-1", "--format=%s"], env=genv, capture_output=True, text=True, cwd=str(fx.repo))
+    R.check("once included, doctor accepts the Git settings; identity and credential helper stay the user's",
+            "~/.gitconfig includes the shared Git settings" in d.stdout and conf("user.name") == "Tester"
+            and conf("credential.helper") == "cache" and conf("merge.conflictStyle") == "zdiff3", d.stdout)
+    R.check("the shared pager falls back to the ordinary pager where delta is missing; piped git output is plain",
+            "delta" in conf("core.pager") and pager.returncode == 0 and pager.stdout == "a diff\n"
+            and log.returncode == 0 and ESC not in log.stdout, (pager, log))
+    (fx.home / ".gitconfig").unlink()
+
+    tmux = shutil.which("tmux", path=managed)
+    if tmux:
+        sock = f"nexus-test-{os.getpid()}"
+        r = subprocess.run([tmux, "-L", sock, "-f", str(fx.home / ".config/tmux/tmux.conf"), "start-server", ";",
+                            "show-options", "-g", "mouse", ";", "show-options", "-s", "set-clipboard", ";", "kill-server"],
+                           env=fx.env(PATH=managed, TERM="xterm-256color"), capture_output=True, text=True, timeout=30)
+        R.check("tmux loads the shared configuration without errors",
+                r.returncode == 0 and "mouse on" in r.stdout and "set-clipboard on" in r.stdout and not r.stderr.strip(),
+                r.stdout + r.stderr)
+        conf = str(fx.home / ".config/tmux/tmux.conf")
+        r = subprocess.run([tmux, "-L", sock, "-f", conf, "start-server", ";", "source-file", conf, ";", "source-file", conf,
+                            ";", "show-options", "-s", "terminal-features", ";", "kill-server"],
+                           env=fx.env(PATH=managed, TERM="xterm-256color"), capture_output=True, text=True, timeout=30)
+        R.check("reloading tmux.conf twice leaves exactly one truecolor entry",
+                r.returncode == 0 and r.stdout.count("*:RGB") == 1, r.stdout + r.stderr)
+    else:
+        print("        (skipped) tmux is not installed on this machine: tmux.conf was not loaded")
+
+    env = fx.env(TERM="xterm-256color")
+    z = shell_session(["zsh", "-i"], env, ['print -r -- "ED:${EDITOR:-unset}:VI:${VISUAL:-unset}:NV:$(command -v nvim):END"'],
+                      str(fx.root))
+    b = shell_session(["bash", "-i"], env, ['echo "ED:${EDITOR:-unset}:NV:$(command -v nvim):END"'], str(fx.root))
+    mz = re.search(r"^ED:(\w+):VI:(\w+):NV:(/.*?):END", z.replace("\r", ""), re.M)
+    mb = re.search(r"^.*?ED:(\w+):NV:(/.*?):END", b.replace("\r", ""), re.M)
+    R.check("zsh on an operator host: EDITOR and VISUAL default to the managed nvim",
+            mz and mz.group(1) == "nvim" and mz.group(2) == "nvim" and "/mise/installs/neovim/" in mz.group(3), z[-500:])
+    R.check("bash on an operator host: the EDITOR set in ~/.bashrc is kept, and nvim is the managed one",
+            mb and mb.group(1) == "vi" and "/mise/installs/neovim/" in mb.group(2), b[-500:])
+    bare = shell_session(["zsh", "-i"], fx.env(TERM="xterm-256color", PATH=fx.path_without("nvim"),
+                                               MISE_DATA_DIR=str(fx.root / "no-mise-data")),
+                         ['print -r -- "ED:${EDITOR:-unset}:END"'], str(fx.root))
+    R.check("where no nvim exists no editor default is set", re.search(r"^ED:unset:END", bare.replace("\r", ""), re.M), bare[-300:])
+
+    # Deselecting a capability removes nothing.
+    fx.write_host("identity = wsl\ncapabilities = common\n")
+    installs = fx.installs()
+    y, s, d = fx.run("sync"), fx.run("status"), fx.run("doctor")
+    R.check("back to common only: sync, status and doctor succeed and manage only the common tools",
+            y.returncode == 0 and s.returncode == 0 and d.returncode == 0
+            and f"{N} managed tools, {N} in sync" in s.stdout and "editor" not in s.stdout, y.stdout + s.stdout + d.stdout)
+    R.check("nothing was removed: operator links, tools, plugins and lockfile entries are all still there",
+            (nvim_dir / "init.lua").is_symlink() and fx.installs() == installs and fx.plugin_head(PLUGIN) == PLUGIN_OLD
+            and sha(fx.lock) == lock_before, (fx.installs(), installs))
+    R.check("doctor notes the leftover operator links and prints the command that removes them",
+            "the 'operator' capability is not enabled, but its links are still deployed" in d.stdout
+            and "-D mise-operator nvim git tmux" in d.stdout, d.stdout)
+    r = fx.run("update", "editor")
+    R.check("update editor on a common-only host does nothing and says why (exit 0)",
+            r.returncode == 0 and "operator capability is not enabled" in r.stdout, r.stdout + r.stderr)
+    fx.write_host("identity = wsl\ncapabilities = common operator\n")
+    R.check("re-enabling operator needs no reinstall", fx.run("status", **op).returncode == 0)
+
+
+def wait_for(cond, limit=60.0):
+    end = time.time() + limit
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def own_temp(directory):
+    """Temporary files nexus left behind (Neovim keeps a directory of its own there)."""
+    return [p for p in directory.iterdir() if not p.name.startswith("nvim.")]
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def test_editor_safety(fx, R):
+    """Editor lockfile ownership: the approved lockfile survives failure, hang-up and SIGKILL."""
+    op = {"PATH": fx.op_path}
+    approved = fx.repo / NVIM_LOCK
+    link = fx.home / ".config/nvim/lazy-lock.json"
+    working = fx.editor_state()["working"]
+    pending = fx.home / ".local/state/nexus/editor.pending"
+    lazy = fx.home / ".local/share/nvim/lazy"
+    plugin = lazy / PLUGIN
+    starts, hold = fx.root / "nvim-starts", fx.root / "nvim-hold"
+    original = approved.read_bytes()
+    porcelain = lambda: git(fx.repo, "status", "--porcelain").stdout
+    newer = git(plugin, "rev-parse", "origin/main").stdout.strip()
+
+    def count():
+        """How often Neovim was started to restore plugins since the last call."""
+        n = len([l for l in starts.read_text().splitlines() if "Lazy! restore" in l]) if starts.exists() else 0
+        starts.unlink(missing_ok=True)
+        return n
+
+    def move_off():
+        git(plugin, "checkout", "-q", "origin/main")
+
+    def held_sync():
+        """Start a sync whose Neovim stops in the middle, as a first install does."""
+        hold.unlink(missing_ok=True)
+        p = fx.popen("sync", NEXUS_TEST_HOLD=str(hold), **op)
+        ready = wait_for(lambda: hold.exists() and hold.read_text().strip().isdigit(), 120)
+        return p, ready, int(hold.read_text()) if ready else 0
+
+    d = fx.run("doctor", **op)
+    R.check("(setup) in sync: Lazy.nvim's working lockfile equals the approved one, which is committed",
+            d.returncode == 0 and working.read_bytes() == original and not pending.exists()
+            and "plugin lockfile matches the committed version" in d.stdout and newer != PLUGIN_OLD, d.stdout)
+
+    # Success.
+    move_off()
+    y = fx.run("sync", NEXUS_TEST_STARTS=str(starts), **op)
+    R.check("a successful restore leaves the approved lockfile byte-identical and still linked; one Neovim start",
+            y.returncode == 0 and fx.plugin_head(PLUGIN) == PLUGIN_OLD and approved.read_bytes() == original
+            and link.is_symlink() and not approved.is_symlink() and count() == 1, y.stdout + y.stderr)
+    R.check("afterwards the working lockfile equals the approved one and no recovery marker is left",
+            working.read_bytes() == original and not pending.exists(), working.read_text())
+
+    # What Lazy.nvim does to its lockfile stays on this machine.
+    managed = ":".join(p for p in fx.mise("bin-paths").stdout.splitlines() if p) + ":" + BASE_PATH
+    subprocess.run(["nvim", "--headless", "+Lazy! update", "+qa"], env=fx.env(PATH=managed), capture_output=True,
+                   text=True, cwd=str(fx.root), timeout=300)
+    s, d = fx.run("status", **op), fx.run("doctor", **op)
+    R.check("':Lazy update' run in Neovim moves the plugins and the working lockfile only: the approved lockfile is untouched",
+            fx.plugin_head(PLUGIN) == newer and newer in working.read_text() and approved.read_bytes() == original
+            and porcelain() == "", (fx.plugin_head(PLUGIN), working.read_text(), porcelain()))
+    R.check("that drift is a problem for status and doctor (exit 1), and sync restores the approved commits",
+            s.returncode == 1 and d.returncode == 1 and "not at the locked commit" in s.stdout
+            and fx.run("sync", **op).returncode == 0 and fx.plugin_head(PLUGIN) == PLUGIN_OLD
+            and working.read_bytes() == original, s.stdout + d.stdout)
+
+    # A damaged working lockfile while the plugins are fine.
+    working.write_text("{\n}\n")
+    before = fx.snapshot()
+    s, d, dry = fx.run("status", **op), fx.run("doctor", **op), fx.run("sync", "--dry-run", **op)
+    R.check("a damaged working lockfile alone: doctor warns, the dry run would refresh it, and neither changes anything",
+            s.returncode == 0 and d.returncode == 0 and "Lazy.nvim's working lockfile differs" in d.stdout
+            and dry.returncode == 0 and "would refresh Lazy.nvim's working lockfile" in dry.stdout
+            and fx.snapshot() == before, d.stdout + dry.stdout + str(diff_state(before, fx.snapshot())))
+    y = fx.run("sync", NEXUS_TEST_STARTS=str(starts), **op)
+    R.check("sync refreshes the working lockfile from the approved one without starting Neovim",
+            y.returncode == 0 and "refreshed Lazy.nvim's working lockfile" in y.stdout
+            and working.read_bytes() == original and count() == 0, y.stdout)
+
+    # An ordinary failure: an approved commit that does not exist, and an entry no spec declares.
+    text = original.decode().replace(PLUGIN_OLD, "0" * 40).replace(
+        "{\n", '{\n  "ghost.nvim": { "branch": "main", "commit": "' + "1" * 40 + '" },\n', 1)
+    approved.write_text(text)
+    tmp = fx.root / "tmp-restore"
+    tmp.mkdir()
+    y = fx.run("sync", NEXUS_TEST_STARTS=str(starts), TMPDIR=str(tmp), **op)
+    R.show("sync with an unreachable approved commit", y.stdout + y.stderr)
+    R.check("a restore that cannot succeed stops after exactly three attempts (exit 1) and leaves no temporary files",
+            y.returncode == 1 and count() == 3 and "sync stopped at: editor" in y.stdout
+            and not own_temp(tmp), (y.stdout + y.stderr, list(tmp.iterdir())))
+    R.check("the failed restore did not touch the (edited, uncommitted) approved lockfile",
+            approved.read_text() == text and link.is_symlink(), approved.read_text())
+    R.check("an unreachable approved commit is named, with what to do instead of repeating the sync",
+            f"{PLUGIN}: the approved commit 0000000 could not be fetched from https://github.com/folke/{PLUGIN}" in y.stdout
+            and "running sync again cannot help" in y.stdout and "approve a commit that exists" in y.stdout, y.stdout)
+    R.check("a lockfile entry that no plugin spec declares is named, with how to remove it",
+            "declared by no plugin spec, so Lazy.nvim never installs it: ghost.nvim" in y.stdout
+            and f"remove the entry from {NVIM_LOCK}" in y.stdout, y.stdout)
+    s, d, u = fx.run("status", **op), fx.run("doctor", **op), fx.run("update", "editor", **op)
+    R.check("the unfinished restore is reported by status and doctor (exit 1); doctor also shows the uncommitted lockfile",
+            s.returncode == 1 and "an editor restore" in s.stdout and "did not finish" in s.stdout
+            and d.returncode == 1 and "did not finish" in d.stdout
+            and "plugin lockfile differs from the committed version" in d.stdout, s.stdout + d.stdout)
+    R.check("update editor refuses to start from an unfinished restore (exit 1) and changes nothing",
+            u.returncode == 1 and "did not finish" in u.stdout and "nexus sync" in u.stdout
+            and approved.read_text() == text, u.stdout + u.stderr)
+    git(fx.repo, "checkout", "--", NVIM_LOCK)
+    y = fx.run("sync", **op)
+    R.check("with the approved lockfile corrected, sync completes and clears the marker",
+            y.returncode == 0 and not pending.exists() and fx.plugin_head(PLUGIN) == PLUGIN_OLD
+            and approved.read_bytes() == original and working.read_bytes() == original, y.stdout + y.stderr)
+
+    # Hang-up while Neovim is in the middle of a restore.
+    move_off()
+    p, ready, nvim_pid = held_sync()
+    truncated = working.read_text()
+    os.kill(p.pid, signal.SIGHUP)
+    out, err = p.communicate(timeout=60)
+    R.check("a hang-up during the restore: nexus exits 129, says the approved lockfile is untouched, and stops its Neovim",
+            ready and p.returncode == 129 and "was not touched" in err and "nexus sync" in err
+            and wait_for(lambda: not pid_alive(nvim_pid), 20), (ready, p.returncode, out, err))
+    R.check("the approved lockfile is byte-identical although the working lockfile was cut down; the marker is kept",
+            approved.read_bytes() == original and truncated == "{\n}\n" and working.read_text() == "{\n}\n"
+            and pending.exists() and porcelain() == "", (truncated, porcelain()))
+    before = fx.snapshot()
+    s, d, dry = fx.run("status", **op), fx.run("doctor", **op), fx.run("sync", "--dry-run", **op)
+    R.show("status after an interrupted restore", s.stdout)
+    R.check("status, doctor and the dry run all report the interrupted restore; none calls it healthy",
+            s.returncode == 1 and "did not finish" in s.stdout and "1 of 2 plugins not at the locked commit" in s.stdout
+            and d.returncode == 1 and "did not finish" in d.stdout
+            and "did not finish" in dry.stdout and "would bring 1 plugin to the locked commit" in dry.stdout,
+            s.stdout + d.stdout + dry.stdout)
+    R.check("those three diagnostics changed nothing", fx.snapshot() == before, diff_state(before, fx.snapshot()))
+    y = fx.run("sync", **op)
+    R.check("the next sync completes the interrupted restore and verifies the plugin commits",
+            y.returncode == 0 and "completing it from the approved lockfile" in y.stdout
+            and "restored: 2 plugins at locked commits" in y.stdout and fx.plugin_head(PLUGIN) == PLUGIN_OLD
+            and fx.plugin_head("lazy.nvim") == LAZY_OLD, y.stdout + y.stderr)
+    R.check("after recovery: approved lockfile byte-identical, working lockfile equal to it, marker removed, doctor healthy",
+            approved.read_bytes() == original and working.read_bytes() == original and not pending.exists()
+            and fx.run("doctor", **op).returncode == 0)
+
+    # SIGKILL: no trap runs, and the Neovim it started is orphaned.
+    move_off()
+    p, ready, nvim_pid = held_sync()
+    os.kill(p.pid, signal.SIGKILL)
+    p.communicate(timeout=60)
+    R.check("SIGKILL during the restore: the approved lockfile is byte-identical and the marker survives",
+            ready and p.returncode == -signal.SIGKILL and approved.read_bytes() == original and pending.exists(),
+            (ready, p.returncode))
+    s, y, u = fx.run("status", **op), fx.run("sync", **op), fx.run("update", "editor", **op)
+    R.check("while the orphaned Neovim still runs, status says so (exit 1) and sync and update refuse to overlap it",
+            pid_alive(nvim_pid) and s.returncode == 1 and "still in progress" in s.stdout
+            and y.returncode == 1 and "still in progress" in y.stdout
+            and u.returncode == 1 and "still in progress" in u.stdout and approved.read_bytes() == original,
+            s.stdout + y.stdout + u.stdout)
+    os.kill(nvim_pid, signal.SIGTERM)
+    ended = wait_for(lambda: not pid_alive(nvim_pid), 20)
+    s, d = fx.run("status", **op), fx.run("doctor", **op)
+    R.check("once it has ended the restore is reported as unfinished (status and doctor exit 1)",
+            ended and s.returncode == 1 and "did not finish" in s.stdout and d.returncode == 1, s.stdout + d.stdout)
+    # A deliberate change of the desired state, made after the interruption.
+    text = original.decode().replace(PLUGIN_OLD, newer)
+    approved.write_text(text)
+    y = fx.run("sync", **op)
+    R.check("recovery follows the approved lockfile as it now is: an uncommitted edit is kept byte for byte and applied",
+            y.returncode == 0 and approved.read_text() == text and fx.plugin_head(PLUGIN) == newer
+            and working.read_text() == text and not pending.exists(), y.stdout + y.stderr)
+    R.check("sync and doctor both point out that the plugin lockfile differs from the committed version",
+            "plugin lockfile differs from the committed version" in y.stdout
+            and "plugin lockfile differs from the committed version" in fx.run("doctor", **op).stdout, y.stdout)
+    git(fx.repo, "checkout", "--", NVIM_LOCK)
+    y = fx.run("sync", **op)
+    R.check("discarding that edit and syncing returns to the committed plugin versions",
+            y.returncode == 0 and fx.plugin_head(PLUGIN) == PLUGIN_OLD and approved.read_bytes() == original
+            and porcelain() == "", y.stdout + porcelain())
+
+    # Things beside the managed state that doctor should mention.
+    stray = lazy / "stray.nvim"
+    stray.mkdir()
+    git(stray, "init", "-q")
+    (fx.home / ".tmux.conf").write_text("set -g mouse off\n")
+    d = fx.run("doctor", **op)
+    R.check("doctor warns about a plugin that is installed but not in the lockfile, and about a legacy ~/.tmux.conf",
+            d.returncode == 0 and "not in the plugin lockfile, so not pinned: stray.nvim" in d.stdout
+            and "~/.tmux.conf exists, and tmux reads it instead" in d.stdout, d.stdout)
+    (fx.home / ".tmux.conf").write_text("source-file ~/.config/tmux/tmux.conf\nset -g mouse off\n")
+    d = fx.run("doctor", **op)
+    R.check("a ~/.tmux.conf that sources the shared configuration is accepted", "~/.tmux.conf exists" not in d.stdout, d.stdout)
+    (fx.home / ".tmux.conf").unlink()
+    shutil.rmtree(stray)
+
+
+def test_editor_lazyvim(fx, R):
+    """The real LazyVim configuration: a first install cut off by a hang-up, then recovered."""
+    repo, home = fx.root / "dotfiles-lazyvim", fx.root / "home-lazyvim"
+    shutil.copytree(fx.repo, repo, symlinks=True)
+    shutil.rmtree(repo / NVIM)
+    shutil.copytree(REPO / NVIM, repo / NVIM)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "the real LazyVim configuration")
+    (home / ".config/nexus").mkdir(parents=True)
+    (home / ".config/nexus/host").write_text("identity = wsl\ncapabilities = common operator\n")
+    # The tools the fixture already installed are reused; everything else is a fresh HOME.
+    env = fx.env(HOME=str(home), PATH=fx.op_path, MISE_DATA_DIR=str(fx.home / ".local/share/mise"))
+    nexus = str(repo / "packages/nexus/.local/bin/nexus")
+    run = lambda *a: subprocess.run([nexus, *a], cwd=str(fx.root), env=env, capture_output=True, text=True, timeout=900)
+    approved, working = repo / NVIM_LOCK, home / ".local/state/nvim/lazy-lock.json"
+    pending = home / ".local/state/nexus/editor.pending"
+    original = approved.read_bytes()
+    want = dict(re.findall(r'"([^"]+)": \{ "branch": "[^"]+", "commit": "([0-9a-f]+)"', original.decode()))
+    lazy = home / ".local/share/nvim/lazy"
+    head = lambda n: git(lazy / n, "rev-parse", "HEAD", check=False).stdout.strip() if (lazy / n / ".git").is_dir() else ""
+
+    p = subprocess.Popen([nexus, "sync"], cwd=str(fx.root), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, start_new_session=True)
+    wait_for(lambda: p.poll() is not None or (lazy.is_dir() and len(list(lazy.iterdir())) >= 6), 300)
+    running = p.poll() is None
+    boot = (head("lazy.nvim"), head("LazyVim"))
+    os.killpg(p.pid, signal.SIGHUP)  # a closed terminal: nexus, Neovim and its git children all get it
+    out, err = p.communicate(timeout=120)
+    time.sleep(2)
+    R.show("interrupted first install", out + err)
+    R.check("(setup) the real configuration has its 32 plugins, and the first install was cut off part-way (exit 129)",
+            len(want) == 32 and running and p.returncode == 129, (len(want), running, p.returncode, out[-600:] + err))
+    R.check("lazy.nvim and LazyVim were in place at their approved commits before Neovim installed anything else",
+            boot == (want["lazy.nvim"], want["LazyVim"]), boot)
+    R.check("the approved lockfile is byte-identical, with all 32 entries, and the repository is clean",
+            approved.read_bytes() == original and git(repo, "status", "--porcelain").stdout == "",
+            git(repo, "status", "--porcelain").stdout)
+    s, d, dry = run("status"), run("doctor"), run("sync", "--dry-run")
+    R.check("status, doctor and the dry run report the unfinished install; none reports a healthy editor",
+            s.returncode == 1 and "did not finish" in s.stdout and re.search(r"\d+ of 32 plugins not at the locked commit", s.stdout)
+            and d.returncode == 1 and "did not finish" in d.stdout and "did not finish" in dry.stdout
+            and "32 plugins at locked commits" not in s.stdout + d.stdout + dry.stdout, s.stdout + d.stdout + dry.stdout)
+    y = run("sync")
+    R.show("recovering sync", y.stdout + y.stderr)
+    off = {n: head(n) for n, c in want.items() if head(n) != c}
+    R.check("the next sync completes the install: all 32 plugins at their approved commits (exit 0)",
+            y.returncode == 0 and not off and "restored: 32 plugins at locked commits" in y.stdout, (y.stdout + y.stderr, off))
+    R.check("the approved lockfile is still byte-identical, the working lockfile equals it, the marker is gone",
+            approved.read_bytes() == original and working.read_bytes() == original and not pending.exists())
+    s, d = run("status"), run("doctor")
+    R.check("status and doctor are healthy afterwards", s.returncode == 0 and d.returncode == 0
+            and "32 plugins at locked commits" in s.stdout, s.stdout + d.stdout)
+
+
+def test_update(fx, R):
+    """nexus update: read-only checks, in-family advancement, pins, family changes, partial failure."""
+    try:
+        _test_update(fx, R)
+    finally:
+        git(fx.repo, "checkout", "--", ".", check=False)
+        fx.write_host("identity = wsl\ncapabilities = common\n")
+        R.check("(teardown) repository clean, host back to the common capability",
+                git(fx.repo, "status", "--porcelain").stdout == "" and fx.run("sync").returncode == 0)
+
+
+def _test_update(fx, R):
+    op = {"PATH": fx.op_path}
+    lazy_lock = fx.repo / NVIM_LOCK
+    porcelain = lambda: git(fx.repo, "status", "--porcelain").stdout
+    head = lambda: git(fx.repo, "rev-parse", "HEAD").stdout.strip()
+
+    R.check("update without a target is a usage error (exit 2); --help exits 0",
+            fx.run("update").returncode == 2 and fx.run("update", "sideways").returncode == 2
+            and fx.run("update", "--help").returncode == 0)
+
+    # Start from an older approved state: lock jq and shfmt as of an old cut-off.
+    # (mise never moves a locked version backwards, so the two entries are
+    # dropped and resolved afresh.)
+    text = fx.lock.read_text()
+    for tool in ("jq", "shfmt"):
+        text = text.replace(fx.lock_block(tool), "")
+    fx.lock.write_text(text)
+    r = fx.mise("lock", "--global", "--platform", "linux-x64,linux-arm64",
+                "--minimum-release-age", OLD_RELEASES, "jq", "shfmt", MISE_LOCKFILE_AUTO_PRUNE="false")
+    y = fx.run("sync", **op)
+    git(fx.repo, "commit", "-q", "-am", "older approved lockfile")
+    old_jq, old_shfmt = fx.lock_version("jq"), fx.lock_version("shfmt")
+    R.check("(setup) the fixture is synced to older locked versions of jq and shfmt",
+            r.returncode == 0 and y.returncode == 0 and old_jq.startswith("1.7") and old_shfmt.startswith("3.1")
+            and porcelain() == "", (r.stderr[-300:], y.stdout, old_jq, old_shfmt))
+    committed = fx.lock.read_bytes()
+    inactive = {t: fx.lock_block(t) for t in ("starship", "eza", "btop", "delta")}
+
+    personal = fx.home / ".config/mise/config.toml"
+    personal.write_text('[tools]\nyq = "4.44"\n')
+    before = fx.snapshot()
+    fx.mise_log.write_text("")
+    c = fx.run("update", "--check", cwd=fx.project, PATH=f"{fx.bin}:{fx.op_path}")
+    R.show("update --check", c.stdout + c.stderr)
+    R.check("--check lists the in-family updates with declared, locked and new versions (exit 0)",
+            c.returncode == 0 and re.search(r"jq\s+1\s+" + re.escape(old_jq) + r"\s+→ 1\.\d+\.\d+", c.stdout)
+            and re.search(r"shfmt\s+3\s+" + re.escape(old_shfmt) + r"\s+→ 3\.\d+\.\d+", c.stdout)
+            and re.search(r"fzf\s+0\.75\s+0\.75\.\d+\s+current", c.stdout)
+            and "2 tools would change" in c.stdout, c.stdout + c.stderr)
+    R.check("--check reports the editor plugins that are behind, and what no lockfile covers",
+            "2 of 2 plugins would be advanced to the head of their branch" in c.stdout and PLUGIN in c.stdout
+            and "are not version-locked" in c.stdout, c.stdout)
+    R.check("--check names the tools it cannot update from this host instead of touching them",
+            re.search(r"not checked, their capability is not enabled on this host:.*starship", c.stdout), c.stdout)
+    R.check("--check changed nothing: manifests, lockfiles, installs, plugins, personal and project files",
+            fx.snapshot() == before and "nothing was changed" in c.stdout, diff_state(before, fx.snapshot()))
+    calls = fx.mise_log.read_text().splitlines()
+    locks = [c_ for c_ in calls if c_.startswith("-C / lock ")]
+    R.check("--check runs mise only at global scope, never installs, and its one lock call is a named dry run",
+            all(c_.startswith("-C / ") for c_ in calls) and len(locks) == 1 and "--dry-run" in locks[0]
+            and set(locks[0].split()[-(N + len(OPERATOR_TOOLS)):]) == set(ACTIVE + OPERATOR_TOOLS)
+            and not [c_ for c_ in calls if re.search(r"\b(install|upgrade|use|prune)\b", c_)], calls)
+
+    fx.mise_log.write_text("")
+    u = fx.run("update", "tools", cwd=fx.project, PATH=f"{fx.bin}:{fx.op_path}")
+    R.show("update tools", u.stdout + u.stderr)
+    new_jq = fx.lock_version("jq")
+    R.check("update tools advances jq and shfmt inside their declared families (exit 0)",
+            u.returncode == 0 and new_jq != old_jq and new_jq.startswith("1.") and fx.lock_version("shfmt").startswith("3.")
+            and fx.lock_version("shfmt") != old_shfmt and f"jq {old_jq} → {new_jq}" in u.stdout, u.stdout + u.stderr)
+    R.check("no other tool left its family or moved: zoxide 0.10.x, fzf 0.75.x, neovim 0.12.x",
+            fx.lock_version("zoxide").startswith("0.10.") and fx.lock_version("fzf").startswith("0.75.")
+            and fx.lock_version("neovim").startswith("0.12."))
+    R.check("lockfile entries of tools this host does not manage are byte-identical",
+            all(fx.lock_block(t) == block and block for t, block in inactive.items()))
+    R.check("only the lockfile changed; it is left uncommitted, and no declaration was edited",
+            porcelain() == f" M {LOCK}\n" and "changed and left uncommitted" in u.stdout and "git" in u.stderr, porcelain())
+    R.check("the new version is installed and the previous one is kept",
+            f"jq/{new_jq}" in fx.installs() and f"jq/{old_jq}" in fx.installs(), fx.installs())
+    backups = list((fx.home / ".local/state/nexus/backup").glob("update-*/mise.local.lock"))
+    R.check("a copy of the previous lockfile was kept outside the repository",
+            len(backups) == 1 and backups[0].read_bytes() == committed, backups)
+    R.check("personal and project tools were not touched",
+            personal.read_text() == '[tools]\nyq = "4.44"\n' and not (fx.home / ".config/mise/mise.lock").exists()
+            and not any(i.startswith(("yq/", "jq/1.6")) for i in fx.installs())
+            and (fx.project / "mise.toml").read_text() == fx.project_toml
+            and [p.name for p in fx.project.iterdir()] == ["mise.toml"], fx.installs())
+    calls = fx.mise_log.read_text().splitlines()
+    R.check("every mise call of the update was global and named the managed tools",
+            all(c_.startswith("-C / ") for c_ in calls)
+            and all(set(c_.split()[-(N + len(OPERATOR_TOOLS)):]) == set(ACTIVE + OPERATOR_TOOLS)
+                    for c_ in calls if re.search(r"^-C / (lock|install) ", c_)), calls)
+    personal.unlink()
+    s, d = fx.run("status", **op), fx.run("doctor", **op)
+    R.check("afterwards status is healthy and doctor points out the uncommitted lockfile",
+            s.returncode == 0 and d.returncode == 0 and "lockfile differs from the committed version" in d.stdout,
+            s.stdout + d.stdout)
+    again = fx.run("update", "tools", **op)
+    R.check("a second update finds nothing to do and changes nothing",
+            again.returncode == 0 and "already up to date" in again.stdout and fx.lock_version("jq") == new_jq, again.stdout)
+
+    git(fx.repo, "checkout", "--", LOCK)
+    y, s = fx.run("sync", **op), fx.run("status", **op)
+    R.check("discarding the lockfile change and syncing returns to the approved versions, offline-capable",
+            y.returncode == 0 and "already at locked versions" in y.stdout and s.returncode == 0
+            and re.search(r"jq\s+1\s+" + re.escape(old_jq), s.stdout), y.stdout + s.stdout)
+
+    # Exact pin and a deliberate family change, both made by editing declarations.
+    common = fx.repo / COMMON
+    declared = common.read_text()
+    common.write_text(declared.replace('jq = "1"', f'jq = "{old_jq}"').replace('zoxide = "0.10"', 'zoxide = "0.9"'))
+    c = fx.run("update", "tools", "--dry-run", **op)
+    R.show("update tools --dry-run after editing declarations", c.stdout)
+    R.check("the check shows the edited declarations as deliberate changes and never crosses a family by itself",
+            c.returncode == 0 and re.search(r"zoxide\s+0\.9\s+0\.10\.\d+\s+→ 0\.9\.\d+ \(declaration changed\)", c.stdout)
+            and re.search(r"zoxide.*exists outside the declared family", c.stdout)
+            and re.search(r"jq\s+" + re.escape(old_jq) + r".*\(declaration changed\).*exists outside the declared family", c.stdout)
+            and fx.lock.read_bytes() == committed, c.stdout)
+    u = fx.run("update", "tools", **op)
+    R.check("applying it pins jq exactly and moves zoxide to the declared family",
+            u.returncode == 0 and fx.lock_version("jq") == old_jq and f'specifiers = ["{old_jq}"]' in fx.lock_block("jq")
+            and fx.lock_version("zoxide").startswith("0.9."), u.stdout + u.stderr)
+    R.check("the family change and the pin are visible as edits to both the declaration and the lockfile",
+            porcelain() == f" M {COMMON}\n M {LOCK}\n", porcelain())
+    c = fx.run("update", "tools", "--dry-run", **op)
+    R.check("an exactly pinned tool is reported as pinned and is not advanced",
+            re.search(r"jq\s+" + re.escape(old_jq) + r"\s+" + re.escape(old_jq) + r"\s+pinned exactly", c.stdout), c.stdout)
+    git(fx.repo, "checkout", "--", ".")
+    fx.run("sync", **op)
+
+    # A failure after the lockfile was advanced.
+    failing = fx.fake_bin("mise", 'case "$*" in *"install --locked"*) echo "mise ERROR simulated download failure" >&2; '
+                                  'exit 1;; *) exec ' + MISE_BIN + ' "$@";; esac')
+    u = fx.run("update", "tools", PATH=f"{failing}:{fx.op_path}")
+    R.show("update tools with a failing install", u.stdout + u.stderr)
+    R.check("a failed install after the lock step: exit 1, says what changed, where the copy is, how to finish or abandon",
+            u.returncode == 1 and "the lockfile was advanced, but installing the new versions failed" in u.stdout
+            and "finish:  nexus sync" in u.stdout and "abandon: cp " in u.stdout
+            and "update stopped at: tools: install" in u.stdout and f"Changed and left in place: {LOCK}" in u.stderr
+            and "Copies from before the update" in u.stderr and fx.lock_version("jq") != old_jq, u.stdout + u.stderr)
+    y, s = fx.run("sync", **op), fx.run("status", **op)
+    R.check("nexus sync completes the interrupted update",
+            y.returncode == 0 and s.returncode == 0 and f"jq/{fx.lock_version('jq')}" in fx.installs(), y.stdout + s.stdout)
+    git(fx.repo, "checkout", "--", ".")
+    fx.run("sync", **op)
+
+    personal.write_text('[tools]\njq = "1.7"\n')
+    u = fx.run("update", "tools", **op)
+    personal.unlink()
+    m = fx.run("update", "tools", PATH=fx.path_without("mise"))
+    R.check("update refuses while a tool is overridden or mise cannot be inspected, and changes nothing",
+            u.returncode == 1 and "overrides it" in u.stdout and "Nothing was changed" in u.stderr
+            and m.returncode == 1 and "mise is not on PATH" in m.stdout and fx.lock.read_bytes() == committed,
+            u.stdout + m.stdout)
+
+    # Editor: check, advance, restore.
+    lazy_before = lazy_lock.read_bytes()
+    offline = {"https_proxy": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9"}
+    tmp = fx.root / "tmp-update"
+    tmp.mkdir()
+    before = fx.snapshot()
+    c = fx.run("update", "editor", "--dry-run", TMPDIR=str(tmp), **op, **offline)
+    u = fx.run("update", "editor", TMPDIR=str(tmp), **op, **offline)
+    R.show("update editor --dry-run, offline", c.stdout + c.stderr)
+    R.check("offline, the editor check is reported as unverified and exits 1; it never says current or up to date",
+            c.returncode == 1 and "could not be inspected for any of the 2 plugins" in c.stdout
+            and "check incomplete" in c.stdout and "up to date" not in c.stdout and "head of its branch" not in c.stdout
+            and "check complete" not in c.stdout, c.stdout + c.stderr)
+    R.check("offline, update editor refuses to run (exit 1); nothing changed and no temporary files are left",
+            u.returncode == 1 and "not updating on an incomplete inspection" in u.stdout and "Nothing was changed" in u.stderr
+            and fx.snapshot() == before and not own_temp(tmp),
+            u.stdout + u.stderr + str(diff_state(before, fx.snapshot())) + str(list(tmp.iterdir())))
+    lazy_lua = fx.repo / NVIM / "lua/config/lazy.lua"
+    lua = lazy_lua.read_text()
+    lazy_lua.write_text(lua.replace("lazy = false }", 'lazy = false, version = "*" }'))
+    c = fx.run("update", "editor", "--dry-run", **op)
+    lazy_lua.write_text(lua)
+    R.show("update editor --dry-run with a version constraint", c.stdout)
+    R.check("newer branch commits of a version-constrained plugin are reported as observed, not as an eligible update",
+            lua != lazy_lua.read_text().replace("lazy = false }", "x") and c.returncode == 0
+            and "1 of 2 plugins would be advanced to the head of their branch" in c.stdout
+            and "held by a constraint that was not evaluated" in c.stdout and f"{PLUGIN} (version *)" in c.stdout
+            and porcelain() == "", c.stdout + porcelain())
+    c = fx.run("update", "editor", "--dry-run", **op)
+    R.check("update editor --dry-run reports the newer commits and changes neither lockfile nor checkouts",
+            c.returncode == 0 and "2 of 2 plugins would be advanced to the head of their branch" in c.stdout
+            and lazy_lock.read_bytes() == lazy_before and fx.plugin_head(PLUGIN) == PLUGIN_OLD, c.stdout + c.stderr)
+    u = fx.run("update", "editor", **op)
+    R.show("update editor", u.stdout + u.stderr)
+    new_plugin = fx.plugin_head(PLUGIN)
+    R.check("update editor advances the plugins and approves the new commits in the repository lockfile; the link is kept",
+            u.returncode == 0 and new_plugin != PLUGIN_OLD and new_plugin in lazy_lock.read_text()
+            and (fx.home / ".config/nvim/lazy-lock.json").is_symlink() and not lazy_lock.is_symlink()
+            and f"{PLUGIN} {PLUGIN_OLD[:7]} → {new_plugin[:7]}" in u.stdout
+            and porcelain() == f" M {NVIM_LOCK}\n" and NVIM_LOCK in u.stdout
+            and fx.editor_state()["working"].read_bytes() == lazy_lock.read_bytes() and not fx.editor_state()["pending"],
+            u.stdout + u.stderr + porcelain())
+    R.check("status is healthy at the new plugin versions, which are uncommitted",
+            fx.run("status", **op).returncode == 0 and head() == git(fx.repo, "rev-parse", "HEAD").stdout.strip())
+    git(fx.repo, "checkout", "--", NVIM_LOCK)
+    s, y = fx.run("status", **op), fx.run("sync", **op)
+    R.check("discarding the plugin lockfile change and syncing restores the approved commits",
+            s.returncode == 1 and y.returncode == 0 and fx.plugin_head(PLUGIN) == PLUGIN_OLD
+            and lazy_lock.read_bytes() == lazy_before, s.stdout + y.stdout)
+
+
 def test_pull(fx, R):
     """--pull: fast-forward only, refuse dirty and diverged, restart afterwards."""
     origin, other = fx.root / "origin.git", fx.root / "other"
@@ -869,7 +1600,8 @@ def test_pull(fx, R):
     entry = "packages/nexus/.local/bin/nexus"
     text = (other / entry).read_text()
     git(other, "pull", "-q", "--ff-only")
-    (other / entry).write_text(text.replace('NEXUS_VERSION="0.1.0"', 'NEXUS_VERSION="9.9.9"')
+    assert re.search(r'NEXUS_VERSION="\d+\.\d+\.\d+"', text)
+    (other / entry).write_text(re.sub(r'NEXUS_VERSION="[\d.]+"', 'NEXUS_VERSION="9.9.9"', text)
                                .replace("now running the retrieved nexus", "now running REVISION-TWO"))
     git(other, "commit", "-q", "-am", "new cli")
     git(other, "push", "-q", "origin", "main")
@@ -957,6 +1689,17 @@ def test_bootstrap(fx, R):
     r = subprocess.run([str(script), "--dry-run"], env=fx.env(), capture_output=True, text=True)
     R.check("with the foundation and host file present it hands over to nexus sync --dry-run",
             r.returncode == 0 and "kept as is" in r.stdout and "dry run complete" in r.stdout, r.stdout + r.stderr)
+    host = fx.home / ".config/nexus/host"
+    host_before = host.read_text()
+    r = subprocess.run([str(script), "--dry-run", "--capabilities", "common operator"], env=fx.env(), capture_output=True, text=True)
+    R.check("--capabilities that conflict with the existing host file are refused (exit 1), with how to change them",
+            r.returncode == 1 and "conflicts with" in r.stderr and '"common operator"' in r.stderr
+            and "edit its 'capabilities =' line" in r.stderr and "Nothing was changed" in r.stderr
+            and "Nexus Workbench bootstrap" not in r.stdout and host.read_text() == host_before, r.stdout + r.stderr)
+    r = subprocess.run([str(script), "--dry-run", "--capabilities", "common"], env=fx.env(), capture_output=True, text=True)
+    R.check("--capabilities that agree with the existing host file are accepted and said to agree",
+            r.returncode == 0 and "--capabilities agrees with it: common" in r.stdout and "dry run complete" in r.stdout
+            and host.read_text() == host_before, r.stdout + r.stderr)
 
 
     r = subprocess.run([str(script), "--dry-run", "--identity", "factory"], env=env, capture_output=True, text=True)
@@ -989,7 +1732,7 @@ TESTS = [test_basics, test_host_config, test_dry_run, test_conflict, test_overri
          test_sync, test_idempotent, test_active_path, test_color, test_identity_change,
          test_precedence, test_lockfile_checks, test_inventory_guard, test_unverified, test_corrupt,
          test_stow_diagnostics, test_hook_check, test_recovery, test_lock_ownership, test_shells,
-         test_pull, test_bootstrap]
+         test_operator, test_editor_safety, test_editor_lazyvim, test_update, test_pull, test_bootstrap]
 # Tests before test_sync need no synced fixture; the rest build on it.
 NEEDS_SYNC = TESTS[TESTS.index(test_sync) + 1:]
 
@@ -1017,7 +1760,10 @@ def main():
             fx.run("sync")
         for test in selected:
             print(f"{test.__name__}: {test.__doc__.splitlines()[0]}")
-            test(fx, R)
+            try:
+                test(fx, R)
+            except Exception:  # a crashed test is a failed test, and the run goes on
+                R.check(f"{test.__name__} ran to completion", False, traceback.format_exc())
         print("repository:")
         after = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=REPO,
                                capture_output=True, text=True).stdout

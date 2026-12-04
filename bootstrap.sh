@@ -5,10 +5,13 @@
 # Establishes the small system foundation the `nexus` CLI needs, then hands
 # over to `nexus sync`. Everything else is the CLI's job.
 #
-#   ./bootstrap.sh [--identity NAME] [--dry-run] [--yes]
+#   ./bootstrap.sh [--identity NAME] [--capabilities "common operator"] [--dry-run] [--yes]
 #
 # Runs as your normal user. sudo is used only for the apt commands printed
 # before they run. Only missing packages are installed; nothing is upgraded.
+# An existing ~/.config/nexus/host is authoritative and is never rewritten:
+# --capabilities that disagree with it are refused, not ignored. To change
+# what a host enables, edit that file, then rerun this script.
 # It does not change the login shell, SSH, firewall or any other policy.
 #
 # Verified on Debian 13 under WSL, where the foundation is already present.
@@ -26,8 +29,14 @@ HOST_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/nexus/host"
 # Debian's `extrepo` package knows how to enable. mise downloads and unpacks
 # tools itself (HTTPS, tar.gz), so curl and unzip are not needed.
 FOUNDATION=(git stow zsh ca-certificates)
+# Added when the host enables the operator capability: a compiler for
+# Tree-sitter parsers and editor plugins, tmux, ncdu. Keep in step with
+# capability_apt in the nexus CLI.
+OPERATOR_PACKAGES=(build-essential tmux ncdu)
 
 identity=""
+capabilities="common"
+capabilities_given=0
 dry=0
 yes=0
 
@@ -44,6 +53,12 @@ while [[ "$#" -gt 0 ]]; do
     identity="$2"
     shift 2
     ;;
+  --capabilities)
+    [[ "$#" -ge 2 ]] || die "--capabilities needs a value, for example \"common operator\""
+    capabilities="$2"
+    capabilities_given=1
+    shift 2
+    ;;
   -n | --dry-run)
     dry=1
     shift
@@ -53,7 +68,7 @@ while [[ "$#" -gt 0 ]]; do
     shift
     ;;
   -h | --help)
-    sed -n '3,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '3,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
     ;;
   *) die "unknown option '$1' (see --help)" ;;
@@ -73,6 +88,38 @@ fi
 # ── Plan ──────────────────────────────────────────────────────────────
 
 installed() { dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null | grep -q '^ii'; }
+
+case " $capabilities " in
+*" common "*) ;;
+*) die "--capabilities must include 'common'" ;;
+esac
+for cap in $capabilities; do
+  case "$cap" in
+  common | operator) ;;
+  *) die "unknown capability '$cap' (known: common operator)" ;;
+  esac
+done
+# An existing host file is authoritative for what this host enables. A
+# request that disagrees with it stops here, before anything is planned.
+capabilities_agree=0
+if [[ -r "$HOST_FILE" ]]; then
+  existing="$(sed -n 's/^[[:space:]]*capabilities[[:space:]]*=[[:space:]]*//p' "$HOST_FILE" | head -n 1)"
+  if [[ "$capabilities_given" -eq 1 ]]; then
+    # shellcheck disable=SC2086  # word splitting is the point: compare as sets
+    if [[ "$(printf '%s\n' $capabilities | sort -u)" != "$(printf '%s\n' $existing | sort -u)" ]]; then
+      die "--capabilities \"$capabilities\" conflicts with $HOST_FILE, which says \"$existing\".
+The host file is authoritative and bootstrap never rewrites it. To change this
+host, edit its 'capabilities =' line, then rerun bootstrap.sh without
+--capabilities (it installs any packages the new selection needs and syncs).
+Nothing was changed."
+    fi
+    capabilities_agree=1
+  fi
+  capabilities="$existing"
+fi
+case " $capabilities " in
+*" operator "*) FOUNDATION+=("${OPERATOR_PACKAGES[@]}") ;;
+esac
 
 missing=()
 for pkg in "${FOUNDATION[@]}"; do
@@ -112,6 +159,7 @@ fi
 write_host=0
 if [[ -e "$HOST_FILE" ]]; then
   say "  host file:  $HOST_FILE (kept as is)"
+  [[ "$capabilities_agree" -eq 0 ]] || say "              --capabilities agrees with it: $capabilities"
   [[ -z "$identity" ]] || say "              --identity ignored: the existing file is authoritative"
 elif [[ -n "$identity" ]]; then
   # The host file is authoritative, so it only ever gets a current name.
@@ -122,7 +170,7 @@ elif [[ -n "$identity" ]]; then
   sh "$REPO/packages/starship/.config/starship/nexus-apply.sh" --check "$identity" >/dev/null 2>&1 ||
     die "unknown identity '$identity' (list them: sh $REPO/packages/starship/.config/starship/nexus-apply.sh)"
   write_host=1
-  say "  host file:  will be created with identity '$identity', capabilities 'common'"
+  say "  host file:  will be created with identity '$identity', capabilities '$capabilities'"
 else
   die "no host configuration yet: rerun with --identity NAME (for example wsl or skyforge)"
 fi
@@ -170,7 +218,7 @@ if [[ "$write_host" -eq 1 ]]; then
     printf '# Machine-local and authoritative for this host; not part of the repository.\n'
     printf '# Read by the nexus CLI (parsed, never executed).\n\n'
     printf 'identity = %s\n' "$identity"
-    printf 'capabilities = common\n'
+    printf 'capabilities = %s\n' "$capabilities"
   } >"$HOST_FILE"
   say "→ wrote $HOST_FILE"
 fi

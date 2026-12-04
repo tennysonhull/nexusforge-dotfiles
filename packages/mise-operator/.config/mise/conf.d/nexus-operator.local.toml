@@ -1,0 +1,23 @@
+# Nexus Workbench: operator capability tools (editing, review, observation).
+#
+# Same rules as nexus-common.local.toml: version families here, exact versions
+# in mise.local.lock, no `latest`. Linked only on hosts whose
+# ~/.config/nexus/host lists the `operator` capability.
+#
+# Not here on purpose: tmux and ncdu (apt, see bootstrap.sh) and the GitHub
+# CLI (apt-owned, with its credential helper).
+#
+# mise's registry would otherwise pick a plugin backend for neovim; the alias
+# keeps it on aqua like every other Nexus tool.
+
+[tool_alias]
+neovim = "aqua:neovim/neovim"
+
+[tools]
+neovim = "0.12"
+tree-sitter = "0.27"
+lazygit = "0.66"
+delta = "0.22"
+shellcheck = "0.11"
+shfmt = "3"
+btop = "1"

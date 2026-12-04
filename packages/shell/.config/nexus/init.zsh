@@ -51,9 +51,11 @@ fi
 
 # ── Default editor ────────────────────────────────
 
+# Only a default: a value already in the environment is kept (set your own in
+# ~/.config/nexus/local.zsh), and nothing is set where Neovim is not installed.
 if command -v nvim >/dev/null 2>&1; then
-    export EDITOR=nvim
-    export VISUAL=nvim
+    [[ -n "${EDITOR:-}" ]] || export EDITOR=nvim
+    [[ -n "${VISUAL:-}" ]] || export VISUAL=nvim
 fi
 
 # ── Nexus Micro Frame ─────────────────────────────

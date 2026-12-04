@@ -1,0 +1,56 @@
+# Nexus Workbench: shared Git settings (operator capability).
+#
+# Included from your own ~/.gitconfig, which Nexus never edits:
+#
+#   git config --global --add include.path ~/.config/git/nexus.gitconfig
+#
+# Put the include near the top of ~/.gitconfig so anything you set there
+# wins. Identity, signing, credential helpers and authentication stay in your
+# own file; nothing here touches them, and nothing here changes how commits,
+# pulls or pushes behave.
+
+[core]
+	# delta when it is installed, otherwise Git's usual pager. Git only starts
+	# a pager on a terminal, so scripts and pipes are unaffected.
+	pager = "if command -v delta >/dev/null 2>&1; then exec delta; else exec ${PAGER:-less}; fi"
+
+[interactive]
+	diffFilter = "if command -v delta >/dev/null 2>&1; then exec delta --color-only; else exec cat; fi"
+
+[delta]
+	navigate = true
+	line-numbers = true
+	dark = true
+	# Tokyo Night (night), matching the prompt and the editor.
+	minus-style = syntax "#37222c"
+	minus-emph-style = syntax "#713137"
+	plus-style = syntax "#20303b"
+	plus-emph-style = syntax "#2c5a66"
+	line-numbers-minus-style = "#b2555b"
+	line-numbers-plus-style = "#266d6a"
+	line-numbers-zero-style = "#3b4261"
+	file-style = "#7dcfff" bold
+	hunk-header-style = syntax
+	hunk-header-decoration-style = "#565f89" box
+
+[diff]
+	algorithm = histogram
+	colorMoved = default
+	renames = true
+
+[merge]
+	# Show the common ancestor between the two sides of a conflict.
+	conflictStyle = zdiff3
+
+[commit]
+	# Show the diff below the message while writing it.
+	verbose = true
+
+[branch]
+	sort = -committerdate
+
+[tag]
+	sort = version:refname
+
+[column]
+	ui = auto

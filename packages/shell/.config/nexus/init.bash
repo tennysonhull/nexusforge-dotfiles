@@ -41,6 +41,15 @@ if command -v mise >/dev/null 2>&1; then
   eval "$(mise activate bash)"
 fi
 
+# ── Default editor ────────────────────────────────
+
+# Only a default: a value you already set (in ~/.bashrc above the hook, or in
+# the environment) is kept, and nothing is set where Neovim is not installed.
+if command -v nvim >/dev/null 2>&1; then
+  [ -n "${EDITOR:-}" ] || export EDITOR=nvim
+  [ -n "${VISUAL:-}" ] || export VISUAL=nvim
+fi
+
 # ── Nexus Micro Frame ─────────────────────────────
 
 if [ -r "$_nexus_config/shell/prompt.sh" ]; then
