@@ -1,0 +1,1556 @@
+#!/usr/bin/env bash
+#
+# ╭ NEXUS WORKBENCH
+#
+# A thin coordinator over git, GNU Stow and mise. It owns:
+#   - the Stow packages of this repository (configuration deployment),
+#   - the tools declared in packages/*/.config/mise/conf.d/nexus-*.local.toml,
+#     pinned by packages/mise/.config/mise/mise.local.lock,
+#   - the generated prompt identity files.
+# Nothing else. See README.md.
+#
+# The whole program lives in functions and runs from the last line, so the
+# file is fully parsed before anything executes: `sync --pull` may replace
+# this file on disk while it is running.
+
+set -uo pipefail
+
+NEXUS_VERSION="0.1.0"
+
+# Oldest mise this program was validated with. It relies on `mise lock`,
+# `install --locked`, `.local.toml` lockfile separation and the column layout
+# of `ls --current --no-header` as they behave in this release.
+MIN_MISE_VERSION="2026.12.1"
+
+# ── Locations ─────────────────────────────────────────────────────────
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+ENTRY_REL="packages/nexus/.local/bin/nexus"
+REPO="${SELF%/"$ENTRY_REL"}"
+
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+
+HOST_FILE="$CONFIG_HOME/nexus/host"
+LOCK_REL="packages/mise/.config/mise/mise.local.lock"
+LOCK="$REPO/$LOCK_REL"
+APPLY="$REPO/packages/starship/.config/starship/nexus-apply.sh"
+THEME="$REPO/packages/starship/.config/starship/starship-nexus.toml"
+IDENTITY_FILE="$STATE_HOME/nexus/identity.sh"
+MISE_INSTALLS="${MISE_DATA_DIR:-$DATA_HOME/mise}/installs"
+MISE_SHIMS="${MISE_DATA_DIR:-$DATA_HOME/mise}/shims"
+
+KNOWN_CAPABILITIES="common"
+
+# Stow packages that make up a capability.
+capability_packages() {
+  case "$1" in
+  common) printf '%s\n' shell starship zsh mise nexus ;;
+  *) return 1 ;;
+  esac
+}
+
+# ── Output ────────────────────────────────────────────────────────────
+#
+# Plain text unless stdout is a terminal; NO_COLOR and TERM=dumb are honored.
+# Colors are the Tokyo Night values of the Micro Frame theme.
+
+C_RESET="" C_MUTED="" C_OK="" C_WARN="" C_FAIL="" C_ACCENT="" C_BOLD=""
+N_FAIL=0
+N_WARN=0
+
+rgb() { # "#rrggbb" -> SGR truecolor foreground
+  local h="${1#\#}"
+  printf '\033[38;2;%d;%d;%dm' "$((16#${h:0:2}))" "$((16#${h:2:2}))" "$((16#${h:4:2}))"
+}
+
+init_colors() {
+  [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-dumb}" != dumb ]] || return 0
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_MUTED="$(rgb '#565f89')"
+  C_OK="$(rgb '#9ece6a')"
+  C_WARN="$(rgb '#e0af68')"
+  C_FAIL="$(rgb '#f7768e')"
+  C_ACCENT="$(rgb "${ID_ACCENT:-#7dcfff}")"
+}
+
+head_line() { printf '%s╭%s %s%s%s\n' "$C_MUTED" "$C_RESET" "$C_BOLD$C_ACCENT" "$1" "$C_RESET"; }
+foot_line() { printf '%s╰%s %s\n' "$C_MUTED" "$C_RESET" "$1"; }
+gap() { printf '%s│%s\n' "$C_MUTED" "$C_RESET"; }
+field() { printf '%s│%s %s%-10s%s %s\n' "$C_MUTED" "$C_RESET" "$C_MUTED" "$1" "$C_RESET" "$2"; }
+section() { printf '%s│%s\n%s│%s %s%s%s\n' "$C_MUTED" "$C_RESET" "$C_MUTED" "$C_RESET" "$C_BOLD" "$1" "$C_RESET"; }
+detail() { printf '%s│%s     %s%s%s\n' "$C_MUTED" "$C_RESET" "$C_MUTED" "$1" "$C_RESET"; }
+
+ok() { printf '%s│%s   %s✓%s %s\n' "$C_MUTED" "$C_RESET" "$C_OK" "$C_RESET" "$1"; }
+note() { printf '%s│%s   %s·%s %s\n' "$C_MUTED" "$C_RESET" "$C_MUTED" "$C_RESET" "$1"; }
+warn() {
+  N_WARN=$((N_WARN + 1))
+  printf '%s│%s   %s!%s %s\n' "$C_MUTED" "$C_RESET" "$C_WARN" "$C_RESET" "$1"
+}
+fail() {
+  N_FAIL=$((N_FAIL + 1))
+  printf '%s│%s   %s✗%s %s\n' "$C_MUTED" "$C_RESET" "$C_FAIL" "$C_RESET" "$1"
+}
+
+die() { # message [exit code]
+  printf 'nexus: %s\n' "$1" >&2
+  exit "${2:-1}"
+}
+
+tilde() { # shorten $HOME to ~ for display
+  if [[ "$1" == "$HOME"* ]]; then printf '~%s' "${1#"$HOME"}"; else printf '%s' "$1"; fi
+}
+
+plural() { # count singular -> "1 tool" / "3 tools"
+  if [[ "$1" -eq 1 ]]; then printf '%s %s' "$1" "$2"; else printf '%s %ss' "$1" "$2"; fi
+}
+
+# ── Host configuration (parsed, never sourced) ────────────────────────
+
+HOST_IDENTITY=""
+HOST_CAPABILITIES=()
+HOST_ERROR=""
+
+# shellcheck disable=SC2094  # the host file is only read; tilde() just formats its path
+load_host() {
+  HOST_IDENTITY="" HOST_CAPABILITIES=() HOST_ERROR=""
+  local line key value n=0 cap seen=" " listed=" "
+
+  if [[ ! -e "$HOST_FILE" ]]; then
+    HOST_ERROR="host configuration not found: $(tilde "$HOST_FILE")"
+    return 1
+  fi
+  if [[ ! -r "$HOST_FILE" ]]; then
+    HOST_ERROR="host configuration is not readable: $(tilde "$HOST_FILE")"
+    return 1
+  fi
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    n=$((n + 1))
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]] && continue
+    if [[ "$line" =~ ^[[:space:]]*([a-z]+)[[:space:]]*=[[:space:]]*([a-z0-9][a-z0-9\ -]*[a-z0-9]|[a-z0-9])[[:space:]]*$ ]]; then
+      key="${BASH_REMATCH[1]}" value="${BASH_REMATCH[2]}"
+    else
+      HOST_ERROR="$(tilde "$HOST_FILE") line $n is not 'key = value'"
+      return 1
+    fi
+    if [[ "$seen" == *" $key "* ]]; then
+      HOST_ERROR="'$key' is set more than once in $(tilde "$HOST_FILE") (line $n)"
+      return 1
+    fi
+    seen+="$key "
+    case "$key" in
+    identity)
+      if [[ ! "$value" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+        HOST_ERROR="identity '$value' is not a valid name"
+        return 1
+      fi
+      HOST_IDENTITY="$value"
+      ;;
+    capabilities)
+      read -r -a HOST_CAPABILITIES <<<"$value"
+      ;;
+    *)
+      HOST_ERROR="unknown key '$key' in $(tilde "$HOST_FILE") line $n"
+      return 1
+      ;;
+    esac
+  done <"$HOST_FILE"
+
+  if [[ -z "$HOST_IDENTITY" ]]; then
+    HOST_ERROR="identity is missing from $(tilde "$HOST_FILE")"
+    return 1
+  fi
+  if [[ "$HOST_IDENTITY" == factory ]]; then
+    HOST_ERROR="identity 'factory' was renamed: use 'skyforge'"
+    return 1
+  fi
+  if ! sh "$APPLY" --check "$HOST_IDENTITY" >/dev/null 2>&1; then
+    HOST_ERROR="identity '$HOST_IDENTITY' is not known to nexus-apply.sh"
+    return 1
+  fi
+  if [[ "${#HOST_CAPABILITIES[@]}" -eq 0 ]]; then
+    HOST_ERROR="capabilities is missing from $(tilde "$HOST_FILE")"
+    return 1
+  fi
+  for cap in "${HOST_CAPABILITIES[@]}"; do
+    if ! capability_packages "$cap" >/dev/null; then
+      HOST_ERROR="capability '$cap' is not available (known: $KNOWN_CAPABILITIES)"
+      return 1
+    fi
+    if [[ "$listed" == *" $cap "* ]]; then
+      HOST_ERROR="capability '$cap' is listed more than once"
+      return 1
+    fi
+    listed+="$cap "
+  done
+  if [[ "$listed" != *" common "* ]]; then
+    HOST_ERROR="capabilities must include 'common'"
+    return 1
+  fi
+  return 0
+}
+
+host_help() {
+  local verb="Create"
+  [[ -e "$HOST_FILE" ]] && verb="Correct"
+  printf '%s\n' \
+    "$verb $(tilde "$HOST_FILE") so that it reads, for example:" \
+    "" \
+    "    identity = wsl" \
+    "    capabilities = common" \
+    "" \
+    "Each key may appear once. Identities are listed by: sh $(tilde "$APPLY")" >&2
+}
+
+PACKAGES=()
+
+load_packages() {
+  PACKAGES=()
+  local cap pkg
+  for cap in "${HOST_CAPABILITIES[@]}"; do
+    while IFS= read -r pkg; do
+      [[ " ${PACKAGES[*]} " == *" $pkg "* ]] || PACKAGES+=("$pkg")
+    done < <(capability_packages "$cap")
+  done
+}
+
+# ── Platform ──────────────────────────────────────────────────────────
+
+PLATFORM_ID="unknown"
+PLATFORM_LABEL="unknown"
+
+detect_platform() {
+  local id="" version="" name="" line
+  if [[ -r /etc/os-release ]]; then
+    while IFS= read -r line; do
+      case "$line" in
+      ID=*) id="${line#ID=}" id="${id//\"/}" ;;
+      VERSION_ID=*) version="${line#VERSION_ID=}" version="${version//\"/}" ;;
+      NAME=*) name="${line#NAME=}" name="${name//\"/}" ;;
+      esac
+    done </etc/os-release
+  fi
+  PLATFORM_ID="${id:-unknown}"
+  PLATFORM_LABEL="${name:-unknown}${version:+ $version}"
+  if [[ -e /proc/sys/fs/binfmt_misc/WSLInterop || "$(uname -r)" == *[Mm]icrosoft* ]]; then
+    PLATFORM_LABEL+=" (WSL)"
+  fi
+}
+
+# ── Intended tools: read from Nexus-owned declarations ────────────────
+#
+# The inventory comes from the fragment files in this repository, not from
+# whatever currently wins mise's precedence. A fragment may contain only
+# comments, one [tools] header and  name = "version"  lines; versions must
+# start with a digit, so `latest` is rejected.
+
+TOOLS=()                # active on this host, in declaration order
+declare -A TOOL_REQUEST # tool -> declared version family
+declare -A TOOL_FILE    # tool -> fragment file name
+ALL_DECLARED=" "        # every tool declared by any capability in the repo
+INVENTORY_ERROR=""
+
+read_fragment() { # file active(0|1)
+  local file="$1" active="$2" line n=0 in_tools=0 name
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    n=$((n + 1))
+    [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]] && continue
+    if [[ "$line" =~ ^\[tools\][[:space:]]*$ ]]; then
+      in_tools=1
+      continue
+    fi
+    if [[ "$in_tools" -eq 1 && "$line" =~ ^([a-z0-9][a-z0-9_-]*)[[:space:]]*=[[:space:]]*\"([0-9][0-9A-Za-z.+-]*)\"[[:space:]]*(#.*)?$ ]]; then
+      name="${BASH_REMATCH[1]}"
+      if [[ "$ALL_DECLARED" == *" $name "* ]]; then
+        INVENTORY_ERROR="$name is declared more than once (${file##*/} line $n)"
+        return 1
+      fi
+      ALL_DECLARED+="$name "
+      if [[ "$active" -eq 1 ]]; then
+        TOOLS+=("$name")
+        TOOL_REQUEST[$name]="${BASH_REMATCH[2]}"
+        TOOL_FILE[$name]="${file##*/}"
+      fi
+      continue
+    fi
+    INVENTORY_ERROR="${file##*/} line $n is not a plain  name = \"version\"  entry"
+    return 1
+  done <"$file"
+  if [[ "$in_tools" -eq 0 ]]; then
+    INVENTORY_ERROR="${file##*/} has no [tools] section"
+    return 1
+  fi
+}
+
+load_inventory() {
+  TOOLS=() TOOL_REQUEST=() TOOL_FILE=() ALL_DECLARED=" " INVENTORY_ERROR=""
+  local file pkg active
+  local found=0
+  for file in "$REPO"/packages/*/.config/mise/conf.d/nexus-*.local.toml; do
+    [[ -f "$file" ]] || continue
+    found=1
+    pkg="${file#"$REPO"/packages/}"
+    pkg="${pkg%%/*}"
+    active=0
+    [[ " ${PACKAGES[*]} " == *" $pkg "* ]] && active=1
+    read_fragment "$file" "$active" || return 1
+  done
+  if [[ "$found" -eq 0 ]]; then
+    INVENTORY_ERROR="no tool declarations found under $(tilde "$REPO")/packages"
+    return 1
+  fi
+  if [[ "${#TOOLS[@]}" -eq 0 ]]; then
+    INVENTORY_ERROR="the enabled capabilities declare no tools"
+    return 1
+  fi
+}
+
+# ── Locked versions: read from the committed lockfile ─────────────────
+
+declare -A LOCK_VERSION LOCK_SPEC LOCK_BACKEND LOCK_PROVENANCE
+LOCK_TOOLS=()
+
+load_lock() {
+  LOCK_VERSION=() LOCK_SPEC=() LOCK_BACKEND=() LOCK_PROVENANCE=() LOCK_TOOLS=()
+  [[ -r "$LOCK" ]] || return 1
+  local line cur="" first=0
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^\[\[tools\.\"?([^]\"]+)\"?\]\]$ ]]; then
+      cur="${BASH_REMATCH[1]}"
+      first=0
+      if [[ -z "${LOCK_VERSION[$cur]:-}" ]]; then
+        LOCK_TOOLS+=("$cur")
+        first=1
+      fi
+    elif [[ -z "$cur" || "$first" -eq 0 ]]; then
+      continue
+    elif [[ "$line" =~ ^version\ =\ \"(.*)\"$ ]]; then
+      LOCK_VERSION[$cur]="${BASH_REMATCH[1]}"
+    elif [[ "$line" =~ ^backend\ =\ \"(.*)\"$ ]]; then
+      LOCK_BACKEND[$cur]="${BASH_REMATCH[1]}"
+    elif [[ "$line" =~ ^specifiers\ =\ \[(.*)\]$ ]]; then
+      LOCK_SPEC[$cur]="${BASH_REMATCH[1]}"
+    elif [[ "$line" =~ ^provenance\ =\ \"(.*)\"$ ]]; then
+      LOCK_PROVENANCE[$cur]="${BASH_REMATCH[1]}"
+    fi
+  done <"$LOCK"
+}
+
+lock_hash() { sha256sum "$LOCK" 2>/dev/null | cut -d' ' -f1; }
+
+# Does the lock satisfy this tool's declaration? Sets LOCK_PROBLEM.
+LOCK_PROBLEM=""
+lock_matches() { # tool
+  local tool="$1" request="${TOOL_REQUEST[$1]}" version="${LOCK_VERSION[$1]:-}"
+  LOCK_PROBLEM=""
+  if [[ -z "$version" ]]; then
+    LOCK_PROBLEM="not in the lockfile"
+  elif [[ "${LOCK_SPEC[$tool]:-}" != *"\"$request\""* ]]; then
+    LOCK_PROBLEM="lockfile was resolved for ${LOCK_SPEC[$tool]:-?}, declaration says \"$request\""
+  elif [[ "$version" != "$request" && "$version" != "$request".* ]]; then
+    LOCK_PROBLEM="locked $version is outside the declared family $request"
+  fi
+  [[ -z "$LOCK_PROBLEM" ]]
+}
+
+# ── mise: always global scope, always an explicit tool list ───────────
+
+MISE=""
+MISE_VERSION=""
+MISE_PROBLEM="" # non-empty when mise cannot be used at all
+
+version_at_least() { # version minimum
+  [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1)" == "$2" ]]
+}
+
+find_mise() {
+  MISE="$(type -P mise 2>/dev/null || true)"
+  MISE_VERSION="" MISE_PROBLEM=""
+  if [[ -z "$MISE" ]]; then
+    MISE_PROBLEM="mise is not on PATH"
+    return
+  fi
+  MISE_VERSION="$("$MISE" -C / version 2>/dev/null | head -n 1 | cut -d' ' -f1)"
+  if [[ ! "$MISE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    MISE_VERSION=""
+    MISE_PROBLEM="$(tilde "$MISE") did not report a version"
+  elif ! version_at_least "$MISE_VERSION" "$MIN_MISE_VERSION"; then
+    MISE_PROBLEM="mise $MISE_VERSION is older than $MIN_MISE_VERSION, the oldest release Nexus was validated with"
+  fi
+}
+
+# `-C /` keeps every call independent of the directory nexus was run from,
+# so a project's mise.toml is neither read nor changed.
+mise_global() { "$MISE" -C / "$@"; }
+
+# Any operation that can change state goes through here. An empty selection
+# would turn `mise install` into "install everything mise can see", so it is
+# refused outright.
+mise_scoped() { # mise arguments...   (the managed tool list is appended)
+  if [[ "${#TOOLS[@]}" -eq 0 ]]; then
+    die "internal error: refusing to run 'mise $*' with an empty managed tool list"
+  fi
+  "$MISE" -C / "$@" "${TOOLS[@]}"
+}
+
+# Effective declarations, as mise resolves them at global scope.
+declare -A EFF_VERSION EFF_SOURCE
+EFF_OTHER=()   # "tool version source" rows that are not Nexus tools
+EFF_PROBLEM="" # non-empty when mise could not be inspected
+
+load_effective() {
+  EFF_VERSION=() EFF_SOURCE=() EFF_OTHER=() EFF_PROBLEM=""
+  if [[ -n "$MISE_PROBLEM" ]]; then
+    EFF_PROBLEM="$MISE_PROBLEM"
+    return 1
+  fi
+  local out line name version source
+  if ! out="$(mise_global ls --current --no-header 2>/dev/null)"; then
+    EFF_PROBLEM="mise could not read its configuration (check: mise -C / ls)"
+    return 1
+  fi
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    if [[ "$line" =~ ^([^[:space:]]+)[[:space:]]+([^[:space:]]+)([[:space:]]\(([a-z\ ]+)\))?[[:space:]]+(.*[^[:space:]])[[:space:]]+[^[:space:]]+$ ]]; then
+      name="${BASH_REMATCH[1]}" version="${BASH_REMATCH[2]}" source="${BASH_REMATCH[5]}"
+      if [[ -n "${TOOL_REQUEST[$name]:-}" ]]; then
+        EFF_VERSION[$name]="$version"
+        EFF_SOURCE[$name]="$source"
+      else
+        EFF_OTHER+=("$name $version $source")
+      fi
+    fi
+  done <<<"$out"
+}
+
+tool_installed() { # tool  -> is the locked version's directory present?
+  local version="${LOCK_VERSION[$1]:-}"
+  [[ -n "$version" && -d "$MISE_INSTALLS/$1/$version" ]]
+}
+
+# Executables each installed tool provides, and what PATH resolves them to.
+declare -A TOOL_BINS      # tool -> lines of "name<TAB>path"
+declare -A TOOL_PATHSTATE # tool -> ok | inactive | absent | shadowed:<path> | nobin
+MISE_ON_PATH=0
+
+load_binaries() {
+  TOOL_BINS=() TOOL_PATHSTATE=()
+  MISE_ON_PATH=0
+  [[ ":$PATH:" == *":$MISE_INSTALLS/"* || ":$PATH:" == *":$MISE_SHIMS:"* ]] && MISE_ON_PATH=1
+  [[ -z "$MISE_PROBLEM" ]] || return 0
+  local tool dir file bin resolved state
+  for tool in "${TOOLS[@]}"; do
+    tool_installed "$tool" || continue
+    state="nobin"
+    while IFS= read -r dir; do
+      [[ -d "$dir" ]] || continue
+      for file in "$dir"/*; do
+        [[ -f "$file" && -x "$file" ]] || continue
+        bin="${file##*/}"
+        TOOL_BINS[$tool]+="$bin"$'\t'"$file"$'\n'
+        [[ "$state" == nobin ]] && state="ok"
+        if [[ "$MISE_ON_PATH" -eq 0 ]]; then
+          state="inactive"
+          continue
+        fi
+        resolved="$(type -P -- "$bin" 2>/dev/null || true)"
+        if [[ -z "$resolved" ]]; then
+          [[ "$state" == ok ]] && state="absent"
+        elif [[ "$resolved" != "$MISE_SHIMS/"* && "$(readlink -f "$resolved")" != "$(readlink -f "$file")" ]]; then
+          state="shadowed:$resolved"
+        fi
+      done
+    done < <(mise_global bin-paths "$tool@${LOCK_VERSION[$tool]}" 2>/dev/null)
+    TOOL_PATHSTATE[$tool]="$state"
+  done
+}
+
+# ── Tool state: the one classifier behind status, doctor and sync ─────
+#
+# The commands react differently to a state, but they never disagree about
+# what the state is. Anything that could not be inspected is `unverified`,
+# never healthy.
+#
+#   code        level  meaning
+#   lock-drift  fail   declaration and lockfile disagree
+#   unverified  fail   mise is missing, too old, or could not be inspected
+#   overridden  fail   another mise config takes precedence over Nexus
+#   unlinked    fail   mise does not see the Nexus declaration
+#   missing     fail   locked version is not installed
+#   corrupt     fail   install directory exists but holds no executable
+#   mismatch    fail   mise resolves a version other than the locked one
+#   absent      warn   installed, but not found on PATH in this shell
+#   shadowed    warn   PATH finds another copy first
+#   ok          ok     installed, and active (or mise is not active here)
+
+TS_CODE="" TS_LEVEL="" TS_TEXT="" TS_HINT=""
+
+classify_tool() { # tool
+  local tool="$1" pathstate
+  TS_CODE="" TS_LEVEL="fail" TS_TEXT="" TS_HINT=""
+  if ! lock_matches "$tool"; then
+    TS_CODE="lock-drift" TS_TEXT="$LOCK_PROBLEM"
+    TS_HINT="the declarations and the lockfile disagree; sync never resolves versions itself"
+  elif [[ -n "$EFF_PROBLEM" ]]; then
+    TS_CODE="unverified" TS_TEXT="not verified: $EFF_PROBLEM"
+  elif [[ -n "${EFF_SOURCE[$tool]:-}" && "${EFF_SOURCE[$tool]}" != */conf.d/"${TOOL_FILE[$tool]}" ]]; then
+    TS_CODE="overridden"
+    TS_TEXT="Nexus declares ${TOOL_REQUEST[$tool]} but ${EFF_SOURCE[$tool]} overrides it with ${EFF_VERSION[$tool]}"
+    TS_HINT="remove $tool from that file, or the Workbench version will not be used"
+  elif [[ -z "${EFF_SOURCE[$tool]:-}" ]]; then
+    TS_CODE="unlinked" TS_TEXT="declaration is not linked into mise"
+    TS_HINT="run: nexus sync"
+  elif ! tool_installed "$tool"; then
+    TS_CODE="missing" TS_TEXT="${LOCK_VERSION[$tool]} is not installed"
+    TS_HINT="run: nexus sync"
+  elif [[ "${TOOL_PATHSTATE[$tool]:-nobin}" == nobin ]]; then
+    TS_CODE="corrupt" TS_TEXT="${LOCK_VERSION[$tool]} is installed but has no executable (damaged installation)"
+    TS_HINT="repair: mise -C / install --locked --force $tool"
+  elif [[ "${EFF_VERSION[$tool]}" != "${LOCK_VERSION[$tool]}" ]]; then
+    TS_CODE="mismatch" TS_TEXT="mise resolves ${EFF_VERSION[$tool]}, lockfile says ${LOCK_VERSION[$tool]}"
+  else
+    pathstate="${TOOL_PATHSTATE[$tool]}"
+    case "$pathstate" in
+    absent)
+      TS_CODE="absent" TS_LEVEL="warn" TS_TEXT="installed but not on PATH in this shell"
+      TS_HINT="open a new shell, or check that the Nexus shell hook is active"
+      ;;
+    shadowed:*)
+      TS_CODE="shadowed" TS_LEVEL="warn"
+      TS_TEXT="PATH resolves to $(tilde "${pathstate#shadowed:}") instead of the Workbench copy"
+      ;;
+    inactive) TS_CODE="ok" TS_LEVEL="ok" TS_TEXT="installed" ;;
+    *) TS_CODE="ok" TS_LEVEL="ok" TS_TEXT="active" ;;
+    esac
+  fi
+}
+
+# Refresh everything the classifier reads from mise.
+inspect_tools() {
+  load_effective || true
+  load_binaries
+}
+
+# ── Stow ──────────────────────────────────────────────────────────────
+
+STOW_STATE=""     # ok | conflicts | missing | error
+STOW_PENDING=()   # LINK / MKDIR / UNLINK lines Stow would act on
+STOW_CONFLICTS=() # conflict descriptions
+STOW_OUTPUT=""    # raw output, for operational errors
+
+stow_run() { # extra stow flags...
+  (cd / && stow --no-folding -d "$REPO/packages" -t "$HOME" "$@" "${PACKAGES[@]}" 2>&1)
+}
+
+stow_plan() {
+  STOW_PENDING=() STOW_CONFLICTS=() STOW_OUTPUT="" STOW_STATE="ok"
+  local line rc
+  if ! type -P stow >/dev/null; then
+    STOW_STATE="missing"
+    return 1
+  fi
+  STOW_OUTPUT="$(stow_run -n -v)"
+  rc=$?
+  while IFS= read -r line; do
+    case "$line" in
+    LINK:* | MKDIR:* | UNLINK:* | RMDIR:*) STOW_PENDING+=("$line") ;;
+    *"* "*) [[ "$line" =~ ^[[:space:]]+\*[[:space:]](.*)$ ]] && STOW_CONFLICTS+=("${BASH_REMATCH[1]}") ;;
+    esac
+  done <<<"$STOW_OUTPUT"
+  if [[ "$rc" -ne 0 ]]; then
+    if [[ "${#STOW_CONFLICTS[@]}" -gt 0 ]]; then STOW_STATE="conflicts"; else STOW_STATE="error"; fi
+    return 1
+  fi
+}
+
+# Report a failed stow_plan. Only real file conflicts are called conflicts.
+report_stow_problem() {
+  local entry
+  case "$STOW_STATE" in
+  missing)
+    fail "stow is not installed, so configuration links cannot be checked or made"
+    detail "run: $(tilde "$REPO")/bootstrap.sh"
+    ;;
+  conflicts)
+    fail "existing files block Nexus configuration (they are never overwritten):"
+    for entry in "${STOW_CONFLICTS[@]}"; do detail "$entry"; done
+    detail "move each file aside, or merge it into the repository, then run: nexus sync"
+    ;;
+  error)
+    fail "stow could not plan the links (an operational error, not a file conflict):"
+    while IFS= read -r entry; do
+      [[ -n "$entry" && "$entry" != WARNING:* ]] && detail "$entry"
+    done <<<"$STOW_OUTPUT"
+    ;;
+  esac
+}
+
+# Dangling symlinks that point into this repository (bounded search).
+broken_links() {
+  {
+    find "$HOME" -maxdepth 1 -xtype l -lname "*${REPO##*/}/packages/*" 2>/dev/null
+    [[ -d "$CONFIG_HOME" ]] && find "$CONFIG_HOME" -maxdepth 4 -xtype l -lname "*${REPO##*/}/packages/*" 2>/dev/null
+    [[ -d "$HOME/.local/bin" ]] && find "$HOME/.local/bin" -maxdepth 1 -xtype l -lname "*${REPO##*/}/packages/*" 2>/dev/null
+  } | sort -u
+}
+
+# ── Identity artifacts (derived from the host configuration) ──────────
+
+ID_ENV="" ID_GLYPH="" ID_ACCENT=""
+
+read_identity_file() {
+  ID_ENV="" ID_GLYPH="" ID_ACCENT=""
+  [[ -r "$IDENTITY_FILE" ]] || return 1
+  local line
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^NEXUS_ENV=\'([a-z0-9-]+)\'$ ]]; then
+      ID_ENV="${BASH_REMATCH[1]}"
+    elif [[ "$line" =~ ^NEXUS_GLYPH=\'([^\']+)\'$ ]]; then
+      ID_GLYPH="${BASH_REMATCH[1]}"
+    elif [[ "$line" =~ ^NEXUS_ACCENT=\'(#[0-9a-fA-F]{6})\'$ ]]; then
+      ID_ACCENT="${BASH_REMATCH[1]}"
+    fi
+  done <"$IDENTITY_FILE"
+}
+
+# current | missing | mismatch | stale
+identity_state() {
+  local shell file
+  read_identity_file || {
+    printf missing
+    return
+  }
+  for shell in zsh bash powershell; do
+    file="$CONFIG_HOME/starship/starship-$shell.toml"
+    if [[ ! -f "$file" ]]; then
+      printf missing
+      return
+    fi
+  done
+  if [[ "$ID_ENV" != "$HOST_IDENTITY" ]]; then
+    printf mismatch
+    return
+  fi
+  for shell in zsh bash powershell; do
+    file="$CONFIG_HOME/starship/starship-$shell.toml"
+    if [[ "$THEME" -nt "$file" || "$APPLY" -nt "$file" ]]; then
+      printf stale
+      return
+    fi
+  done
+  if [[ "$APPLY" -nt "$IDENTITY_FILE" ]]; then
+    printf stale
+    return
+  fi
+  printf current
+}
+
+# ── Repository state ──────────────────────────────────────────────────
+
+REPO_BRANCH="" REPO_HEAD="" REPO_DIRTY=0
+
+load_repo() {
+  REPO_BRANCH="$(git -C "$REPO" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+  REPO_HEAD="$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || true)"
+  REPO_DIRTY="$(git -C "$REPO" status --porcelain 2>/dev/null | wc -l)"
+}
+
+# clean | modified | untracked
+lock_git_state() {
+  if ! git -C "$REPO" ls-files --error-unmatch -- "$LOCK_REL" >/dev/null 2>&1; then
+    printf untracked
+  elif ! git -C "$REPO" diff --quiet HEAD -- "$LOCK_REL" 2>/dev/null; then
+    printf modified
+  else
+    printf clean
+  fi
+}
+
+# ── Shared loading for the commands ───────────────────────────────────
+
+locate_repo() {
+  if [[ "$REPO" == "$SELF" || ! -d "$REPO/packages" ]]; then
+    die "cannot locate the Nexus repository from $SELF"
+  fi
+}
+
+# Everything a command needs to know before it may touch anything. Exits
+# with a diagnostic when the host or the declarations cannot be read, so no
+# command continues with a partial picture.
+require_context() {
+  locate_repo
+  detect_platform
+  if ! load_host; then
+    printf 'nexus: %s\n\n' "$HOST_ERROR" >&2
+    host_help
+    exit 1
+  fi
+  load_packages
+  if ! load_inventory; then
+    die "cannot read the tool declarations: $INVENTORY_ERROR"
+  fi
+  load_lock || true
+  find_mise
+  read_identity_file || true
+  init_colors
+  load_repo
+}
+
+host_summary() {
+  local caps="${HOST_CAPABILITIES[*]}" glyph=""
+  [[ "$ID_ENV" == "$HOST_IDENTITY" && -n "$ID_GLYPH" ]] && glyph="$C_ACCENT$ID_GLYPH$C_RESET "
+  printf '%s%s · %s · %s' "$glyph" "$HOST_IDENTITY" "$PLATFORM_LABEL" "${caps// /, }"
+}
+
+repo_summary() {
+  local text
+  text="$(tilde "$REPO") · ${REPO_BRANCH:-detached} @ ${REPO_HEAD:-?}"
+  if [[ "$REPO_DIRTY" -gt 0 ]]; then
+    text+=" · $(plural "$REPO_DIRTY" "uncommitted change")"
+  else
+    text+=" · clean"
+  fi
+  printf '%s' "$text"
+}
+
+# Copies of a binary on PATH that are not the Workbench one, one per real file.
+other_copies() { # binary name
+  local entry real seen=$'\n'
+  while IFS= read -r entry; do
+    [[ -n "$entry" && "$entry" != "$MISE_INSTALLS/"* && "$entry" != "$MISE_SHIMS/"* ]] || continue
+    real="$(readlink -f "$entry")"
+    [[ "$seen" == *$'\n'"$real"$'\n'* ]] && continue
+    seen+="$real"$'\n'
+    printf '%s\n' "$entry"
+  done < <(type -aP -- "$1" 2>/dev/null)
+}
+
+package_owner() { # path -> " (apt: package)" when dpkg owns it
+  local real owner
+  real="$(readlink -f "$1" 2>/dev/null || true)"
+  owner="$(dpkg-query -S "$real" 2>/dev/null | head -n 1 | cut -d: -f1)"
+  [[ -n "$owner" ]] && printf ' (apt: %s)' "$owner"
+}
+
+# Informational list of unmanaged copies of the managed binaries.
+# Returns 1 when there are none.
+note_other_copies() { # suffix text
+  local tool bin file entry none=1
+  for tool in "${TOOLS[@]}"; do
+    while IFS=$'\t' read -r bin file; do
+      [[ -n "$bin" ]] || continue
+      while IFS= read -r entry; do
+        note "$bin: $(tilde "$entry")$(package_owner "$entry")$1"
+        none=0
+      done < <(other_copies "$bin")
+    done <<<"${TOOL_BINS[$tool]:-}"
+  done
+  return "$none"
+}
+
+# ── nexus status ──────────────────────────────────────────────────────
+
+cmd_status() {
+  local all=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+    -a | --all) all=1 ;;
+    -h | --help)
+      usage_status
+      return 0
+      ;;
+    *) die "status: unknown option '$arg' (see: nexus status --help)" 2 ;;
+    esac
+  done
+
+  require_context
+  inspect_tools
+
+  local idstate tool mark color attention=0 n_ok=0 n_warn=0 n_fail=0 summary
+  idstate="$(identity_state)"
+  stow_plan || true
+
+  head_line "Nexus Workbench $NEXUS_VERSION"
+  field host "$(host_summary)"
+  field repo "$(repo_summary)"
+  case "$STOW_STATE" in
+  ok)
+    if [[ "${#STOW_PENDING[@]}" -eq 0 ]]; then
+      field links "$(plural "${#PACKAGES[@]}" package) linked"
+    else
+      attention=1
+      field links "${C_WARN}$(plural "${#STOW_PENDING[@]}" "pending change")${C_RESET} · run: nexus sync"
+    fi
+    ;;
+  conflicts)
+    attention=1
+    field links "${C_FAIL}$(plural "${#STOW_CONFLICTS[@]}" "conflicting file")${C_RESET} · run: nexus doctor"
+    ;;
+  missing)
+    attention=1
+    field links "${C_FAIL}not verified: stow is not installed${C_RESET}"
+    ;;
+  *)
+    attention=1
+    field links "${C_FAIL}not verified: stow failed${C_RESET} · run: nexus doctor"
+    ;;
+  esac
+  if [[ "$idstate" == current ]]; then
+    field identity "current"
+  else
+    attention=1
+    field identity "${C_WARN}$idstate${C_RESET} · run: nexus sync"
+  fi
+  if [[ -n "$EFF_PROBLEM" ]]; then
+    field mise "${C_FAIL}$EFF_PROBLEM${C_RESET}"
+  fi
+
+  gap
+  printf '%s│%s %s%-10s %-9s %-9s %-9s %s%s\n' "$C_MUTED" "$C_RESET" "$C_MUTED" \
+    tool declared locked resolved state "$C_RESET"
+  for tool in "${TOOLS[@]}"; do
+    classify_tool "$tool"
+    case "$TS_LEVEL" in
+    ok) n_ok=$((n_ok + 1)) mark="✓" color="$C_OK" ;;
+    warn) n_warn=$((n_warn + 1)) mark="!" color="$C_WARN" ;;
+    *) n_fail=$((n_fail + 1)) mark="✗" color="$C_FAIL" ;;
+    esac
+    printf '%s│%s %-10s %-9s %-9s %-9s %s%s%s %s\n' "$C_MUTED" "$C_RESET" "$tool" \
+      "${TOOL_REQUEST[$tool]}" "${LOCK_VERSION[$tool]:--}" "${EFF_VERSION[$tool]:--}" \
+      "$color" "$mark" "$C_RESET" "$TS_TEXT"
+  done
+
+  [[ "$all" -eq 1 ]] && status_inventory
+
+  summary="$(plural "${#TOOLS[@]}" "managed tool"), $n_ok in sync"
+  [[ "$n_warn" -gt 0 ]] && summary+=", $(plural "$n_warn" warning)"
+  [[ "$n_fail" -gt 0 ]] && summary+=", $(plural "$n_fail" problem)"
+  [[ "$n_warn" -gt 0 || "$n_fail" -gt 0 ]] && summary+=" · run: nexus doctor"
+  if [[ "$MISE_ON_PATH" -eq 0 && -z "$EFF_PROBLEM" ]]; then
+    summary+=" · mise is not active in this shell, PATH not checked"
+  fi
+  foot_line "$summary"
+  [[ "$n_fail" -eq 0 && "$attention" -eq 0 ]]
+}
+
+status_inventory() {
+  local tool bin file row name version source
+
+  section "Managed tools: owner mise, backend and verification from the lockfile"
+  for tool in "${TOOLS[@]}"; do
+    printf '%s│%s   %-10s %-28s %s\n' "$C_MUTED" "$C_RESET" "$tool" \
+      "${LOCK_BACKEND[$tool]:--}" "checksum${LOCK_PROVENANCE[$tool]:+ + ${LOCK_PROVENANCE[$tool]}}"
+    while IFS=$'\t' read -r bin file; do
+      [[ -n "$bin" ]] && detail "$bin → $(tilde "$file")"
+    done <<<"${TOOL_BINS[$tool]:-}"
+  done
+
+  section "Other copies on PATH (not managed by Nexus)"
+  note_other_copies "" || note "none"
+
+  section "Other global mise tools (personal, not managed by Nexus)"
+  if [[ "${#EFF_OTHER[@]}" -eq 0 ]]; then
+    note "none"
+  else
+    for row in "${EFF_OTHER[@]}"; do
+      read -r name version source <<<"$row"
+      note "$name $version · $source"
+    done
+  fi
+
+  section "System foundation (owner: apt)"
+  for name in git stow zsh ca-certificates mise; do
+    version="$(dpkg-query -W -f='${Version}' "$name" 2>/dev/null || true)"
+    if [[ -n "$version" ]]; then
+      note "$name $version"
+    else
+      note "$name: not installed through apt"
+    fi
+  done
+}
+
+# ── nexus doctor ──────────────────────────────────────────────────────
+
+cmd_doctor() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+    -h | --help)
+      usage_doctor
+      return 0
+      ;;
+    *) die "doctor: unknown option '$arg' (see: nexus doctor --help)" 2 ;;
+    esac
+  done
+
+  require_context
+  inspect_tools
+
+  head_line "Nexus Workbench doctor"
+  field host "$(host_summary)"
+
+  doctor_foundation
+  doctor_repository
+  doctor_links
+  doctor_identity
+  doctor_tools
+  doctor_shell
+
+  gap
+  if [[ "$N_FAIL" -gt 0 ]]; then
+    foot_line "${C_FAIL}$(plural "$N_FAIL" problem)${C_RESET}, $(plural "$N_WARN" warning) · most are fixed by: nexus sync"
+    return 1
+  fi
+  if [[ "$N_WARN" -gt 0 ]]; then
+    foot_line "${C_OK}no problems${C_RESET}, ${C_WARN}$(plural "$N_WARN" warning)${C_RESET}"
+  else
+    foot_line "${C_OK}no problems${C_RESET}"
+  fi
+  return 0
+}
+
+doctor_foundation() {
+  section "Foundation"
+  local path real first="" others=() seen=$'\n'
+  if [[ "$PLATFORM_ID" == debian ]]; then
+    ok "platform: $PLATFORM_LABEL"
+  else
+    warn "platform $PLATFORM_LABEL is not a supported platform yet (Debian only)"
+  fi
+  if type -P git >/dev/null; then
+    ok "git: $(tilde "$(type -P git)")"
+  else
+    fail "git is not installed · run: $(tilde "$REPO")/bootstrap.sh"
+  fi
+  if type -P stow >/dev/null; then
+    ok "stow: $(tilde "$(type -P stow)")"
+  else
+    fail "stow is not installed · run: $(tilde "$REPO")/bootstrap.sh"
+  fi
+  if type -P zsh >/dev/null; then
+    ok "zsh: $(tilde "$(type -P zsh)")"
+  else
+    warn "zsh is not installed · run: $(tilde "$REPO")/bootstrap.sh"
+  fi
+
+  if [[ -z "$MISE" ]]; then
+    fail "mise is not on PATH · run: $(tilde "$REPO")/bootstrap.sh"
+    return
+  fi
+  while IFS= read -r path; do
+    real="$(readlink -f "$path")"
+    [[ "$seen" == *$'\n'"$real"$'\n'* ]] && continue
+    seen+="$real"$'\n'
+    if [[ -z "$first" ]]; then first="$path"; else others+=("$path"); fi
+  done < <(type -aP mise)
+  if [[ -n "$MISE_PROBLEM" ]]; then
+    fail "$MISE_PROBLEM"
+    detail "mise is owned by apt: sudo apt-get install --only-upgrade mise"
+  else
+    ok "mise: $(tilde "$first") $MISE_VERSION$(package_owner "$first")"
+  fi
+  for path in "${others[@]}"; do
+    warn "second mise installation: $(tilde "$path")$(package_owner "$path") · keep one"
+  done
+}
+
+doctor_repository() {
+  section "Repository"
+  local tool foreign=() drift=0
+  note "$(repo_summary)"
+
+  if [[ ! -r "$LOCK" ]]; then
+    fail "lockfile is missing: $(tilde "$LOCK")"
+    return
+  fi
+
+  case "$(lock_git_state)" in
+  clean) ok "lockfile matches the committed version" ;;
+  untracked) note "lockfile is not committed yet" ;;
+  modified)
+    warn "lockfile differs from the committed version (unexpected unless you are updating)"
+    detail "inspect: git -C $(tilde "$REPO") diff -- $LOCK_REL"
+    detail "discard: git -C $(tilde "$REPO") checkout -- $LOCK_REL"
+    ;;
+  esac
+
+  for tool in "${TOOLS[@]}"; do
+    lock_matches "$tool" || drift=1 # each one is reported under Managed tools
+  done
+  [[ "$drift" -eq 0 ]] && ok "every declared tool is locked to a version in its declared family"
+
+  for tool in "${LOCK_TOOLS[@]}"; do
+    [[ "$ALL_DECLARED" == *" $tool "* ]] || foreign+=("$tool")
+  done
+  if [[ "${#foreign[@]}" -gt 0 ]]; then
+    warn "lockfile has entries no Nexus declaration asks for: ${foreign[*]}"
+    detail "personal tools belong in ~/.config/mise/config.toml, never in a *.local.toml file"
+    detail "nothing is removed automatically; restore with git checkout if unintended"
+  else
+    ok "lockfile contains only Nexus-declared tools"
+  fi
+
+  for tool in "${TOOLS[@]}"; do
+    if [[ -n "${LOCK_BACKEND[$tool]:-}" && "${LOCK_BACKEND[$tool]}" != aqua:* ]]; then
+      warn "$tool is locked with backend ${LOCK_BACKEND[$tool]}, expected aqua"
+    fi
+  done
+}
+
+doctor_links() {
+  section "Configuration links"
+  local entry broken=0
+  if stow_plan; then
+    if [[ "${#STOW_PENDING[@]}" -eq 0 ]]; then
+      ok "$(plural "${#PACKAGES[@]}" package) linked: ${PACKAGES[*]}"
+    else
+      fail "$(plural "${#STOW_PENDING[@]}" "link change") pending · run: nexus sync"
+      for entry in "${STOW_PENDING[@]}"; do detail "$entry"; done
+    fi
+  else
+    report_stow_problem
+  fi
+
+  while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
+    warn "dangling link into the repository: $(tilde "$entry")"
+    broken=1
+  done < <(broken_links)
+  [[ "$broken" -eq 0 ]] && ok "no dangling links into the repository"
+}
+
+doctor_identity() {
+  section "Identity"
+  case "$(identity_state)" in
+  current) ok "prompt identity generated for '$HOST_IDENTITY'" ;;
+  missing) fail "prompt identity files are missing · run: nexus sync" ;;
+  mismatch) fail "prompt identity is '$ID_ENV' but the host file says '$HOST_IDENTITY' · run: nexus sync" ;;
+  stale) fail "prompt identity is older than the theme · run: nexus sync" ;;
+  esac
+}
+
+doctor_tools() {
+  section "Managed tools"
+  local tool healthy=1 drift=0 file
+
+  if [[ -n "$EFF_PROBLEM" ]]; then
+    fail "tools could not be verified: $EFF_PROBLEM"
+    healthy=0
+  fi
+  for tool in "${TOOLS[@]}"; do
+    classify_tool "$tool"
+    case "$TS_LEVEL" in
+    ok) continue ;;
+    warn) warn "$tool: $TS_TEXT" ;;
+    *)
+      healthy=0
+      [[ "$TS_CODE" == unverified ]] && continue # reported once, above
+      [[ "$TS_CODE" == lock-drift ]] && drift=1
+      fail "$tool: $TS_TEXT"
+      ;;
+    esac
+    [[ -n "$TS_HINT" ]] && detail "$TS_HINT"
+  done
+  if [[ "$healthy" -eq 1 ]]; then
+    ok "$(plural "${#TOOLS[@]}" tool) installed at locked versions: ${TOOLS[*]}"
+  fi
+
+  if [[ -z "$EFF_PROBLEM" && "$drift" -eq 0 ]] && ! mise_scoped lock --global --check >/dev/null 2>&1; then
+    fail "mise reports the lockfile would fail a locked install (mise -C / lock -g --check)"
+  fi
+
+  if [[ -z "$EFF_PROBLEM" && "$MISE_ON_PATH" -eq 0 ]]; then
+    note "mise is not active in this shell, so PATH resolution was not checked"
+  fi
+
+  # *.local.toml files in mise's global config share mise.local.lock, which
+  # is the lockfile this repository commits. That name space is Nexus's.
+  for file in "$CONFIG_HOME/mise/config.local.toml" "$CONFIG_HOME"/mise/conf.d/*.local.toml; do
+    [[ -f "$file" && ! -L "$file" ]] || continue
+    grep -Eq '^[[:space:]]*\[tools' "$file" || continue
+    warn "$(tilde "$file") declares tools: *.local.toml files share the Nexus lockfile"
+    detail "move personal tools to ~/.config/mise/config.toml"
+  done
+
+  note_other_copies ", unused while mise is active" || true
+}
+
+# Does the file have an uncommented line that sources the hook?
+hook_active() { # rc file, hook file name (regex)
+  [[ -f "$1" ]] && grep -Eq "^[[:space:]]*[^#[:space:]].*nexus/$2" "$1"
+}
+
+# shellcheck disable=SC2088  # "~" in these messages is display text
+doctor_shell() {
+  section "Shell integration"
+  local login
+  if hook_active "$HOME/.bashrc" 'init\.bash'; then
+    ok "~/.bashrc sources the Nexus hook"
+  else
+    warn "~/.bashrc does not source ~/.config/nexus/init.bash (see README: Shell integration)"
+  fi
+  if hook_active "$HOME/.zshrc" 'init\.zsh'; then
+    ok "~/.zshrc sources the Nexus hook"
+  else
+    warn "~/.zshrc does not source ~/.config/nexus/init.zsh"
+  fi
+  login="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7)"
+  note "login shell: ${login:-unknown} (never changed by Nexus)"
+}
+
+# ── nexus sync ────────────────────────────────────────────────────────
+
+STEPS_DONE=()
+
+step_done() { STEPS_DONE+=("$1"); }
+
+sync_abort() { # failed-step remaining-steps...
+  local failed="$1"
+  shift
+  gap
+  foot_line "${C_FAIL}sync stopped at: $failed${C_RESET}"
+  {
+    printf '\n'
+    if [[ "${#STEPS_DONE[@]}" -gt 0 ]]; then
+      printf 'Completed and left in place: %s\n' "${STEPS_DONE[*]}"
+    else
+      printf 'Nothing was changed.\n'
+    fi
+    [[ "$#" -gt 0 ]] && printf 'Not run: %s\n' "$*"
+    printf 'Sync is not atomic. Every step is safe to repeat: fix the problem above, then run nexus sync again.\n'
+  } >&2
+  exit 1
+}
+
+cmd_sync() {
+  local dry=0 pull=0 arg title
+  for arg in "$@"; do
+    case "$arg" in
+    -n | --dry-run) dry=1 ;;
+    --pull) pull=1 ;;
+    -h | --help)
+      usage_sync
+      return 0
+      ;;
+    *) die "sync: unknown option '$arg' (see: nexus sync --help)" 2 ;;
+    esac
+  done
+
+  title="Nexus Workbench sync"
+  [[ "$dry" -eq 1 ]] && title+=" · dry run, nothing will be changed"
+
+  # The pull comes first and needs only the repository: a revision whose
+  # declarations or lockfile are broken must still be able to fetch the fix.
+  # Everything else is evaluated afterwards, by the revision the pull produced.
+  if [[ "$pull" -eq 1 ]]; then
+    locate_repo
+    read_identity_file || true
+    init_colors
+    load_repo
+    head_line "$title"
+    sync_pull "$dry"
+    require_context
+  else
+    require_context
+    head_line "$title"
+    if [[ -n "${NEXUS_SYNC_PULLED:-}" ]]; then
+      field repo "fast-forwarded $NEXUS_SYNC_PULLED · now running the retrieved nexus"
+    fi
+  fi
+  field host "$(host_summary)"
+
+  sync_preflight
+  sync_links "$dry"
+  sync_identity "$dry"
+  sync_tools "$dry"
+
+  gap
+  if [[ "$dry" -eq 1 ]]; then
+    foot_line "dry run complete · nothing was changed"
+  elif [[ "$N_WARN" -gt 0 ]]; then
+    foot_line "${C_OK}in sync${C_RESET}, ${C_WARN}$(plural "$N_WARN" warning)${C_RESET} · run: nexus doctor"
+  else
+    foot_line "${C_OK}in sync${C_RESET} · open a new shell to pick up changed configuration"
+  fi
+}
+
+# Fast-forward the repository from its upstream, or refuse. Runs before any
+# declaration, host file or lockfile of the current revision is evaluated.
+sync_pull() { # dry
+  section "Repository"
+  local rest=(preflight links identity tools)
+  local remote merge upstream before after counts ahead behind remote_head entry
+
+  if ! type -P git >/dev/null; then
+    fail "git is not installed"
+    sync_abort "pull" "${rest[@]}"
+  fi
+  if [[ -z "$REPO_BRANCH" ]]; then
+    fail "--pull: the repository is on a detached HEAD"
+    sync_abort "pull" "${rest[@]}"
+  fi
+  remote="$(git -C "$REPO" config --get "branch.$REPO_BRANCH.remote" || true)"
+  merge="$(git -C "$REPO" config --get "branch.$REPO_BRANCH.merge" || true)"
+  if [[ -z "$remote" || -z "$merge" ]]; then
+    fail "--pull: branch $REPO_BRANCH has no upstream to pull from"
+    sync_abort "pull" "${rest[@]}"
+  fi
+  if [[ "$remote" == "." || "$merge" != refs/heads/* ]]; then
+    fail "--pull: the upstream of $REPO_BRANCH is not a branch on a remote; this arrangement is not supported"
+    detail "update the repository with git yourself, then run: nexus sync"
+    sync_abort "pull" "${rest[@]}"
+  fi
+  if ! upstream="$(git -C "$REPO" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)"; then
+    fail "--pull: the upstream of $REPO_BRANCH ($remote ${merge#refs/heads/}) has never been fetched"
+    detail "run once: git -C $(tilde "$REPO") fetch $remote"
+    sync_abort "pull" "${rest[@]}"
+  fi
+  if [[ "$REPO_DIRTY" -gt 0 ]]; then
+    fail "--pull: the repository has $(plural "$REPO_DIRTY" "uncommitted change"); commit or stash first"
+    sync_abort "pull" "${rest[@]}"
+  fi
+  before="$(git -C "$REPO" rev-parse HEAD)"
+
+  if [[ "$1" -eq 1 ]]; then
+    remote_head="$(git -C "$REPO" ls-remote "$remote" "$merge" 2>/dev/null | cut -f1)"
+    if [[ -z "$remote_head" ]]; then
+      fail "could not read $upstream from $remote"
+      sync_abort "pull" "${rest[@]}"
+    elif [[ "$remote_head" == "$before" ]]; then
+      ok "already up to date with $upstream"
+    elif git -C "$REPO" merge-base --is-ancestor "$remote_head" HEAD 2>/dev/null; then
+      ok "nothing to pull: the local branch is ahead of $upstream"
+    else
+      note "would fetch $upstream (${remote_head:0:7}) and fast-forward if possible"
+      note "the rest of this preview describes the current revision, not the new one"
+    fi
+    return
+  fi
+
+  if ! git -C "$REPO" fetch --quiet "$remote"; then
+    fail "git fetch $remote failed"
+    sync_abort "pull" "${rest[@]}"
+  fi
+  counts="$(git -C "$REPO" rev-list --left-right --count "HEAD...$upstream" 2>/dev/null || true)"
+  ahead="" behind=""
+  read -r ahead behind <<<"$counts" || true
+  if [[ ! "$ahead" =~ ^[0-9]+$ || ! "$behind" =~ ^[0-9]+$ ]]; then
+    fail "could not compare the local branch with $upstream"
+    sync_abort "pull" "${rest[@]}"
+  fi
+  if [[ "$behind" -eq 0 ]]; then
+    if [[ "$ahead" -gt 0 ]]; then
+      ok "nothing to pull: $(plural "$ahead" "local commit") ahead of $upstream"
+    else
+      ok "already up to date with $upstream"
+    fi
+    return
+  fi
+  if [[ "$ahead" -gt 0 ]]; then
+    fail "local branch and $upstream have diverged ($ahead ahead, $behind behind); not pulling"
+    sync_abort "pull" "${rest[@]}"
+  fi
+  if ! git -C "$REPO" merge --quiet --ff-only "$upstream"; then
+    fail "fast-forward to $upstream failed"
+    sync_abort "pull" "${rest[@]}"
+  fi
+  after="$(git -C "$REPO" rev-parse HEAD)"
+  ok "fast-forwarded ${before:0:7} → ${after:0:7}"
+  step_done "pull (${before:0:7} → ${after:0:7})"
+
+  # The repository now holds a possibly different nexus and layout. This
+  # process evaluates nothing further and hands over to the retrieved program.
+  entry="$REPO/$ENTRY_REL"
+  if [[ ! -f "$entry" || ! -x "$entry" ]]; then
+    fail "the retrieved revision has no executable nexus at $ENTRY_REL"
+    detail "nothing was applied; read that revision's README for its entry point"
+    detail "to go back: git -C $(tilde "$REPO") reset --keep ${before:0:7}"
+    sync_abort "pull" "${rest[@]}"
+  fi
+  gap
+  foot_line "restarting with the retrieved nexus"
+  NEXUS_SYNC_PULLED="${before:0:7} → ${after:0:7}" exec "$entry" sync
+}
+
+# Everything that can be known before anything is changed.
+sync_preflight() {
+  section "Preflight"
+  local rest=(links identity tools)
+  local tool bad=0
+
+  if ! type -P git >/dev/null; then
+    fail "git is not installed · run: $(tilde "$REPO")/bootstrap.sh"
+    bad=1
+  fi
+  if [[ -n "$MISE_PROBLEM" ]]; then
+    fail "$MISE_PROBLEM · run: $(tilde "$REPO")/bootstrap.sh"
+    bad=1
+  fi
+  if [[ ! -r "$LOCK" ]]; then
+    fail "lockfile is missing: $(tilde "$LOCK")"
+    bad=1
+  fi
+  if ! stow_plan; then
+    report_stow_problem
+    bad=1
+  fi
+  [[ "$bad" -eq 0 ]] || sync_abort "preflight" "${rest[@]}"
+  ok "no conflicting files"
+
+  # Tool states that linking and installing cannot fix are known already:
+  # a personal override is visible to mise before any Nexus file is linked.
+  inspect_tools
+  if [[ -n "$EFF_PROBLEM" ]]; then
+    fail "tools cannot be verified: $EFF_PROBLEM"
+    sync_abort "preflight" "${rest[@]}"
+  fi
+  for tool in "${TOOLS[@]}"; do
+    classify_tool "$tool"
+    case "$TS_CODE" in
+    lock-drift | overridden | corrupt | mismatch)
+      fail "$tool: $TS_TEXT"
+      [[ -n "$TS_HINT" ]] && detail "$TS_HINT"
+      bad=1
+      ;;
+    esac
+  done
+  [[ "$bad" -eq 0 ]] || sync_abort "preflight" "${rest[@]}"
+  ok "$(plural "${#TOOLS[@]}" "declared tool") locked, none overridden: ${TOOLS[*]}"
+}
+
+sync_links() { # dry
+  section "Configuration links"
+  local entry out
+  # Planned by preflight (stow_plan), which also proved there are no conflicts.
+  if [[ "${#STOW_PENDING[@]}" -eq 0 ]]; then
+    ok "$(plural "${#PACKAGES[@]}" package) already linked: ${PACKAGES[*]}"
+    return
+  fi
+  if [[ "$1" -eq 1 ]]; then
+    for entry in "${STOW_PENDING[@]}"; do
+      [[ "$entry" == LINK:* ]] || continue
+      entry="${entry#LINK: }"
+      note "would link ~/${entry%% => *}"
+    done
+    return
+  fi
+  if ! out="$(stow_run)"; then
+    fail "stow failed while linking:"
+    while IFS= read -r entry; do detail "$entry"; done <<<"$out"
+    step_done "links (possibly partial)"
+    sync_abort "links" identity tools
+  fi
+  for entry in "${STOW_PENDING[@]}"; do
+    [[ "$entry" == LINK:* ]] || continue
+    entry="${entry#LINK: }"
+    ok "linked ~/${entry%% => *}"
+  done
+  step_done links
+}
+
+sync_identity() { # dry
+  section "Identity"
+  local state out
+  state="$(identity_state)"
+  if [[ "$state" == current ]]; then
+    ok "prompt identity for '$HOST_IDENTITY' is current"
+    return
+  fi
+  if [[ "$1" -eq 1 ]]; then
+    note "would generate prompt identity for '$HOST_IDENTITY' (now: $state)"
+    return
+  fi
+  if ! out="$(sh "$APPLY" "$HOST_IDENTITY" 2>&1)"; then
+    fail "nexus-apply.sh $HOST_IDENTITY failed:"
+    while IFS= read -r state; do detail "$state"; done <<<"$out"
+    sync_abort "identity" tools
+  fi
+  ok "generated prompt identity for '$HOST_IDENTITY'"
+  step_done identity
+}
+
+sync_tools() { # dry
+  section "Tools"
+  local tool need=() before after bad=0
+
+  # Re-inspect: the declarations may only just have been linked.
+  inspect_tools
+  if [[ -n "$EFF_PROBLEM" ]]; then
+    fail "tools cannot be verified: $EFF_PROBLEM"
+    sync_abort "tools"
+  fi
+  for tool in "${TOOLS[@]}"; do
+    classify_tool "$tool"
+    case "$TS_CODE" in
+    missing) need+=("$tool") ;;
+    unlinked)
+      # Expected in a dry run before the first sync; an error after linking.
+      if [[ "$1" -eq 1 ]]; then
+        tool_installed "$tool" || need+=("$tool")
+      else
+        fail "$tool: $TS_TEXT, even after linking"
+        bad=1
+      fi
+      ;;
+    ok | absent | shadowed) ;;
+    *)
+      fail "$tool: $TS_TEXT"
+      [[ -n "$TS_HINT" ]] && detail "$TS_HINT"
+      bad=1
+      ;;
+    esac
+  done
+  [[ "$bad" -eq 0 ]] || sync_abort "tools"
+
+  if [[ "$1" -eq 1 ]]; then
+    for tool in "${need[@]}"; do note "would install $tool ${LOCK_VERSION[$tool]}"; done
+    [[ "${#need[@]}" -gt 0 ]] && return
+  elif [[ "${#need[@]}" -gt 0 ]]; then
+    note "installing: ${need[*]}"
+    before="$(lock_hash)"
+    if ! mise_scoped install --locked >&2; then
+      fail "mise install --locked failed (output above)"
+      detail "tools that did install are kept; a repeated sync resumes"
+      sync_abort "tools"
+    fi
+    after="$(lock_hash)"
+    if [[ "$before" != "$after" ]]; then
+      fail "the lockfile changed during a locked install; it was not reverted"
+      detail "inspect: git -C $(tilde "$REPO") diff -- $LOCK_REL"
+      sync_abort "tools"
+    fi
+    step_done tools
+    inspect_tools
+  fi
+
+  # Final verdict, from the same classifier status and doctor use.
+  for tool in "${TOOLS[@]}"; do
+    classify_tool "$tool"
+    [[ "$1" -eq 1 && "$TS_CODE" == unlinked ]] && continue
+    if [[ "$TS_LEVEL" == fail ]]; then
+      fail "$tool: $TS_TEXT"
+      [[ -n "$TS_HINT" ]] && detail "$TS_HINT"
+      bad=1
+      continue
+    fi
+    [[ " ${need[*]} " == *" $tool "* ]] && ok "installed $tool ${LOCK_VERSION[$tool]}"
+    [[ "$TS_LEVEL" == warn ]] && warn "$tool: $TS_TEXT"
+  done
+  [[ "$bad" -eq 0 ]] || sync_abort "tools"
+  if [[ "${#need[@]}" -eq 0 ]]; then
+    ok "$(plural "${#TOOLS[@]}" tool) already at locked versions"
+  fi
+}
+
+# ── Help ──────────────────────────────────────────────────────────────
+
+usage() {
+  cat <<EOF
+Nexus Workbench $NEXUS_VERSION
+
+Usage: nexus <command> [options]
+
+Commands:
+  status [--all]             Host, repository and managed tool state
+  doctor                     Diagnose problems (exit 1 when any are found)
+  sync [--dry-run] [--pull]  Reconcile this machine with the repository
+
+Options:
+  -h, --help                 Show help (also: nexus <command> --help)
+  -V, --version              Show the version
+
+Nexus manages only what this repository declares: its Stow packages, the
+tools in its mise declarations at their locked versions, and the generated
+prompt identity. It never upgrades versions, commits, pushes or deletes.
+
+Repository: $(tilde "$REPO")
+EOF
+}
+
+usage_status() {
+  cat <<'EOF'
+Usage: nexus status [--all]
+
+Summarize the host identity, repository state and each managed tool:
+declared family, locked version, the version mise resolves, and its state.
+Read-only. Anything that could not be inspected is shown as "not verified",
+never as healthy.
+
+  -a, --all   Also list backends and verification, binaries, other copies on
+              PATH, personal mise tools and the apt-owned foundation
+
+Exit status: 0 when everything is in place (warnings allowed), 1 when a tool
+has a problem or could not be verified, links are pending or blocked, or the
+prompt identity is not current.
+EOF
+}
+
+usage_doctor() {
+  cat <<'EOF'
+Usage: nexus doctor
+
+Check the foundation, repository, lockfile, configuration links, prompt
+identity, managed tools and shell hooks. Read-only.
+
+  ✓ healthy    ! warning (worth a look)    ✗ problem (Nexus-owned, actionable)
+  · information about software Nexus does not manage
+
+Exit status: 0 when there are no problems (warnings allowed), 1 otherwise.
+EOF
+}
+
+usage_sync() {
+  cat <<'EOF'
+Usage: nexus sync [--dry-run] [--pull]
+
+Reconcile this machine with the repository as it is checked out:
+  1. preflight   prerequisites, conflicting files, lockfile, tool overrides
+  2. links       deploy the Stow packages (existing files are never replaced)
+  3. identity    generate the prompt identity from ~/.config/nexus/host
+  4. tools       mise install --locked for the declared tools only
+
+Sync installs exactly the locked versions and never advances them. It is not
+atomic; each step is safe to repeat, and a stopped sync reports what was
+completed. A damaged installation is reported with a repair command and is
+not reinstalled automatically.
+
+  -n, --dry-run   Show what would change; change nothing
+      --pull      First fast-forward the repository from its upstream branch.
+                  Refused when the tree is dirty, the branch has diverged, HEAD
+                  is detached, or the upstream is not a branch on a remote.
+                  The pull happens before the current revision is evaluated,
+                  and after a fast-forward the retrieved nexus takes over.
+                  It runs whatever the upstream branch holds: pull only from
+                  a remote you control.
+EOF
+}
+
+# ── Entry point ───────────────────────────────────────────────────────
+
+main() {
+  local command="${1:-}"
+  [[ "$#" -gt 0 ]] && shift
+  case "$command" in
+  status) cmd_status "$@" ;;
+  doctor) cmd_doctor "$@" ;;
+  sync) cmd_sync "$@" ;;
+  -V | --version | version) printf 'nexus %s\n' "$NEXUS_VERSION" ;;
+  -h | --help | help) usage ;;
+  "")
+    usage >&2
+    return 2
+    ;;
+  *)
+    printf "nexus: unknown command '%s'\n\n" "$command" >&2
+    usage >&2
+    return 2
+    ;;
+  esac
+}
+
+main "$@"
+exit $?

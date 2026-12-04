@@ -2,16 +2,21 @@
 
 # ╭ NEXUS / MICRO FRAME
 #
-# Version: 1.3
+# Version: 1.4
 # Generates machine-specific and shell-specific Starship configuration
 # files, and the machine identity used by the Zsh transient prompt.
 #
-# Usage:
+# Normally run by `nexus sync`, which takes the identity from the
+# machine-local ~/.config/nexus/host file. Direct use:
 #   sh nexus-apply.sh wsl
-#   sh nexus-apply.sh factory
+#   sh nexus-apply.sh skyforge
 #   sh nexus-apply.sh omarchy-laptop
 #   sh nexus-apply.sh omarchy-desktop
 #   sh nexus-apply.sh windows
+#   sh nexus-apply.sh --check <identity>   validate the name, write nothing
+#
+# `factory` is accepted as a deprecated alias of `skyforge` for one release:
+# a factory is a role a host may have, not a host.
 #
 # Outputs (always outside the dotfiles repository):
 #   ${XDG_CONFIG_HOME:-~/.config}/starship/starship-{zsh,bash,powershell}.toml
@@ -23,10 +28,21 @@ config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/starship"
 source_file="$config_dir/starship-nexus.toml"
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/nexus"
 
+check_only=0
+if [ "${1:-}" = "--check" ]; then
+  check_only=1
+  shift
+fi
+
 environment="${1:-}"
 grey="#808080"
 
 # ── Machine identity ─────────────────────
+
+if [ "$environment" = "factory" ]; then
+  printf '%s\n' "nexus-apply: 'factory' is a deprecated alias; use 'skyforge'." >&2
+  environment="skyforge"
+fi
 
 case "$environment" in
 windows)
@@ -37,7 +53,7 @@ wsl)
   glyph="▣"
   accent="#7dcfff"
   ;;
-factory)
+skyforge)
   glyph="⌬"
   accent="#e0af68"
   ;;
@@ -51,17 +67,21 @@ omarchy-desktop)
   ;;
 *)
   printf '%s\n' \
-    "Usage: $0 <environment>" \
+    "Usage: $0 [--check] <identity>" \
     "" \
-    "Available environments:" \
+    "Available identities:" \
     "  windows" \
     "  wsl" \
-    "  factory" \
+    "  skyforge" \
     "  omarchy-laptop" \
     "  omarchy-desktop" >&2
   exit 1
   ;;
 esac
+
+if [ "$check_only" -eq 1 ]; then
+  exit 0
+fi
 
 # ── Validate source ───────────────────────
 
@@ -171,7 +191,7 @@ generate_identity() {
 
 # ── Generate shell variants ──────────────
 
-printf '\nNexus Micro Frame v1.3\n'
+printf '\nNexus Micro Frame v1.4\n'
 printf 'Environment: %s %s\n\n' "$glyph" "$environment"
 
 # Zsh: colored environment indicator.

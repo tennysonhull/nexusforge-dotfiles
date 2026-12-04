@@ -1,0 +1,17 @@
+# Nexus Workbench: common capability tools (owner: mise, backend: aqua).
+#
+# Declare a version family; mise.local.lock pins the exact release.
+#   >= 1.0 tools: major family.   0.x tools: minor family.
+# Only plain  name = "version"  lines belong here: `nexus` parses this file.
+# The ".local" in the file name makes mise lock these tools in
+# mise.local.lock, separate from the personal ~/.config/mise/mise.lock.
+
+[tools]
+starship = "1"
+zoxide = "0.10"
+fzf = "0.75"
+ripgrep = "16"
+fd = "10"
+bat = "0.26"
+eza = "0.23"
+jq = "1"
