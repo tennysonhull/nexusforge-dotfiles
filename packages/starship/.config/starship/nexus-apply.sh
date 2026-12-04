@@ -2,7 +2,7 @@
 
 # ╭ NEXUS / MICRO FRAME
 #
-# Version: 1.2
+# Version: 1.3
 # Generates machine-specific and shell-specific Starship configuration
 # files, and the machine identity used by the Zsh transient prompt.
 #
@@ -94,10 +94,9 @@ palette_value() {
 }
 
 muted="$(palette_value muted)"
-error="$(palette_value red)"
 
-if [ -z "$muted" ] || [ -z "$error" ]; then
-  printf 'Palette entries "muted" and "red" not found in %s\n' \
+if [ -z "$muted" ]; then
+  printf 'Palette entry "muted" not found in %s\n' \
     "$source_file" >&2
   exit 1
 fi
@@ -163,7 +162,6 @@ generate_identity() {
     printf "NEXUS_ACCENT='%s'\n" "$accent"
     printf "NEXUS_INDICATOR='%s'\n" "$accent"
     printf "NEXUS_MUTED='%s'\n" "$muted"
-    printf "NEXUS_ERROR='%s'\n" "$error"
   } >"$pending"
 
   commit_write "$target_file"
@@ -173,7 +171,7 @@ generate_identity() {
 
 # ── Generate shell variants ──────────────
 
-printf '\nNexus Micro Frame v1.2\n'
+printf '\nNexus Micro Frame v1.3\n'
 printf 'Environment: %s %s\n\n' "$glyph" "$environment"
 
 # Zsh: colored environment indicator.

@@ -41,7 +41,7 @@ SMKX, RMKX = "\x1b[?1h\x1b=", "\x1b[?1l\x1b>"
 RGB = {
     "accent_wsl": "125;207;255",      # #7dcfff
     "accent_factory": "224;175;104",  # #e0af68
-    "error": "247;118;142",           # #f7768e
+    "red": "247;118;142",             # #f7768e (palette red: must never color an arrow)
     "muted": "86;95;137",             # #565f89
     "grey": "128;128;128",            # #808080
 }
@@ -292,6 +292,11 @@ def history_colors(raw):
     return re.findall(pat, t)
 
 
+def active_arrow_colors(raw):
+    """RGB of every arrow drawn by Starship's character module (bold, truecolor)."""
+    return re.findall(r"\x1b\[1;38;2;([\d;]+)m[❯❮]", raw.decode("utf-8", "replace"))
+
+
 def count_calls(path):
     if not path.exists():
         return 0, 0
@@ -349,9 +354,9 @@ def test_apply(fx, R):
         f = star / name
         R.check(f"{name} is a regular file in HOME", f.is_file() and not f.is_symlink())
     R.check("identity.sh written to XDG state", ident.is_file())
-    R.check("identity.sh is POSIX-sourceable with expected values",
+    R.check("identity.sh is POSIX-sourceable with expected values (no error color)",
             subprocess.run(["sh", "-c", '. "$1" && [ "$NEXUS_GLYPH" = "▣" ] && '
-                            '[ "$NEXUS_MUTED" = "#565f89" ] && [ "$NEXUS_ERROR" = "#f7768e" ]',
+                            '[ "$NEXUS_MUTED" = "#565f89" ] && [ -z "${NEXUS_ERROR+x}" ]',
                             "sh", str(ident)]).returncode == 0)
     leftovers = [p.name for d in (star, ident.parent) for p in d.iterdir() if p.name.startswith(".")]
     R.check("no temporary files left behind", not leftovers, leftovers)
@@ -399,10 +404,14 @@ def test_core(fx, R):
             [l for l in lines if re.match(TS + " ", l)][:3])
 
     colors = history_colors(raw)
-    a, e = RGB["accent_wsl"], RGB["error"]
-    want = [a, a, a, e, a, a, a, a, a, e, a, a]
-    R.check("6  arrow is red only after failed commands (false, failed cd)",
-            [c[1] for c in colors] == want, [c[1] for c in colors])
+    a = RGB["accent_wsl"]
+    R.check("6  historical arrow is always the accent color, also after false / failed cd",
+            [c[1] for c in colors] == [a] * 12, [c[1] for c in colors])
+    active_arrows = active_arrow_colors(raw)
+    R.check("6  active arrow is always the accent color, also after failures",
+            len(active_arrows) >= 13 and set(active_arrows) == {a}, active_arrows)
+    R.check("6  palette red never appears in any prompt", RGB["red"] not in
+            raw.decode("utf-8", "replace"))
     R.check("10 indicator uses the identity color", {c[0] for c in colors} == {a})
 
     left, right = count_calls(log)
@@ -540,8 +549,8 @@ def test_factory(fx, R):
     R.check("factory glyph ⌬ in active and historical prompts", ok, why)
     colors = history_colors(raw)
     a = RGB["accent_factory"]
-    R.check("factory indicator #e0af68; arrow red after failure",
-            colors == [(a, a), (a, RGB["error"])], colors)
+    R.check("factory indicator and arrow #e0af68, also after a failure",
+            colors == [(a, a), (a, a)] and set(active_arrow_colors(raw)) == {a}, colors)
 
 
 def identity_case(fx, R, name, content, expect_msg, env=None):
@@ -573,12 +582,23 @@ def test_identity_failures(fx, R):
     identity_case(fx, R, "incomplete", re.sub(r"(?m)^NEXUS_MUTED=.*\n", "", good),
                   "NEXUS_MUTED missing")
     marker = fx.root / "pwned"
-    identity_case(fx, R, "malformed", good + f"touch {marker}\n", "malformed line 8")
+    identity_case(fx, R, "malformed", good + f"touch {marker}\n",
+                  f"malformed line {len(good.splitlines()) + 1}")
     R.check("malformed: identity file content is never executed", not marker.exists())
-    identity_case(fx, R, "bad-color", good.replace("'#f7768e'", "'red'"),
-                  "NEXUS_ERROR is not a #rrggbb color")
+    identity_case(fx, R, "bad-color", good.replace("'#565f89'", "'grey'"),
+                  "NEXUS_MUTED is not a #rrggbb color")
     identity_case(fx, R, "bad-glyph", good.replace("'▣'", "'$(id)'"), "NEXUS_GLYPH must be")
     identity_case(fx, R, "disabled", good, None, env={"NEXUS_TRANSIENT_PROMPT": "0"})
+
+    # An identity.sh written by nexus-apply.sh v1.2 still carries NEXUS_ERROR.
+    legacy = fx.home / ".state-legacy"
+    (legacy / "nexus").mkdir(parents=True)
+    (legacy / "nexus/identity.sh").write_text(good + "NEXUS_ERROR='#f7768e'\n")
+    lines = screen_of(fx.zsh(["false\r", "true\r"], XDG_STATE_HOME=str(legacy)))
+    R.show("identity: legacy", lines)
+    R.check("legacy identity with NEXUS_ERROR still loads (key ignored)",
+            not any(l.startswith("nexus:") for l in lines)
+            and sum(1 for l in lines if re.match(TS + " ", l)) == 2, lines)
 
 
 def test_no_starship(fx, R):
@@ -607,6 +627,8 @@ def test_bash(fx, R):
     R.check("bash: uses starship-bash.toml with grey indicator",
             any(l.endswith("/.config/starship/starship-bash.toml") for l in lines)
             and f"38;2;{RGB['grey']}m▣" in raw.decode("utf-8", "replace"))
+    R.check("bash: arrow is the accent color, also after `false`",
+            set(active_arrow_colors(raw)) == {RGB["accent_wsl"]}, active_arrow_colors(raw))
 
 
 def test_fold_guard(fx, R):

@@ -163,8 +163,9 @@ format = "[$duration]($style)"
 [character]
 format = '$symbol '
 
+# The arrow is always the environment accent; exit status is not signalled.
 success_symbol = '[▣](bold indicator) [❯](bold accent)'
-error_symbol = '[▣](bold indicator) [❯](bold red)'
+error_symbol = '[▣](bold indicator) [❯](bold accent)'
 
 vimcmd_symbol = '[▣](bold indicator) [❮](bold accent)'
 vimcmd_replace_one_symbol = '[▣](bold indicator) [❮](bold violet)'

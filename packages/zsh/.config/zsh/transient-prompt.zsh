@@ -1,7 +1,8 @@
 # Nexus Micro Frame — context-sensitive transient prompt (native Zsh)
 #
 # Active prompt:     the full Starship prompt (information panel + input line).
-# Historical prompt: HH:MM <glyph> ❯ <command>, preceded by the information
+# Historical prompt: HH:MM <glyph> ❯ <command> (arrow always in the accent
+#                    color, like the active prompt), preceded by the information
 #                    panel when the directory differs from that of the most
 #                    recent panel left in scrollback.
 #
@@ -44,7 +45,7 @@ function _nexus_load_identity() {
   fi
 
   if [[ -z $problem ]]; then
-    for key in NEXUS_ENV NEXUS_GLYPH NEXUS_ACCENT NEXUS_INDICATOR NEXUS_MUTED NEXUS_ERROR; do
+    for key in NEXUS_ENV NEXUS_GLYPH NEXUS_ACCENT NEXUS_INDICATOR NEXUS_MUTED; do
       if [[ -z ${id[$key]} ]]; then
         problem="$key missing from ${file/#$HOME/~}"
         break
@@ -53,7 +54,7 @@ function _nexus_load_identity() {
   fi
 
   if [[ -z $problem ]]; then
-    for key in NEXUS_ACCENT NEXUS_INDICATOR NEXUS_MUTED NEXUS_ERROR; do
+    for key in NEXUS_ACCENT NEXUS_INDICATOR NEXUS_MUTED; do
       if [[ ${id[$key]} != \#[[:xdigit:]](#c6) ]]; then
         problem="$key is not a #rrggbb color"
         break
@@ -75,7 +76,7 @@ function _nexus_load_identity() {
     return 1
   fi
 
-  for key in NEXUS_ENV NEXUS_GLYPH NEXUS_ACCENT NEXUS_INDICATOR NEXUS_MUTED NEXUS_ERROR; do
+  for key in NEXUS_ENV NEXUS_GLYPH NEXUS_ACCENT NEXUS_INDICATOR NEXUS_MUTED; do
     typeset -g $key=${id[$key]}
   done
 }
@@ -111,12 +112,8 @@ function _nexus_transient_finish() {
   [[ $CONTEXT == start ]] || return 0      # not PS2 continuation, vared or select
   _nexus_line_open=0
 
-  # Same semantics as Starship's character module: unset or 0 = success.
-  local arrow=$NEXUS_ACCENT
-  (( ${STARSHIP_CMD_STATUS:-0} )) && arrow=$NEXUS_ERROR
-
   # Only validated identity values go into the prompt string itself.
-  local line="%F{$NEXUS_MUTED}%D{%H:%M}%f %B%F{$NEXUS_INDICATOR}$NEXUS_GLYPH%f %F{$arrow}❯%f%b "
+  local line="%F{$NEXUS_MUTED}%D{%H:%M}%f %B%F{$NEXUS_INDICATOR}$NEXUS_GLYPH%f %F{$NEXUS_ACCENT}❯%f%b "
 
   if [[ $PWD != $_nexus_panel_pwd ]]; then
     _nexus_panel_pwd=$PWD
