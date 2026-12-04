@@ -9,6 +9,8 @@
 #   - the generated prompt identity files,
 #   - on operator hosts, the approved editor plugin versions in lazy-lock.json
 #     (Lazy.nvim itself only ever writes a machine-local working copy).
+# For the `secrets` (Doppler) and `containers` (rootless Podman) capabilities
+# it owns nothing: it reports whether the local prerequisites are in place.
 # Nothing else. See README.md. `nexus update` lives in lib/update.bash.
 #
 # The whole program lives in functions and runs from the last line, so the
@@ -17,7 +19,7 @@
 
 set -uo pipefail
 
-NEXUS_VERSION="0.2.0"
+NEXUS_VERSION="0.3.0"
 
 # Oldest mise this program was validated with. It relies on `mise lock`,
 # `install --locked`, `.local.toml` lockfile separation and the column layout
@@ -54,14 +56,17 @@ EDITOR_LOG="$STATE_HOME/nexus/editor.log"
 EDITOR_FLOCK="$STATE_HOME/nexus/editor.lock"      # held while an editor operation runs
 EDITOR_PENDING="$STATE_HOME/nexus/editor.pending" # exists until that operation is verified
 
-KNOWN_CAPABILITIES="common operator"
+KNOWN_CAPABILITIES="common operator secrets containers"
 
 # Stow packages that make up a capability. Every host has `common`;
 # `operator` adds the editor, Git and tmux configuration and their tools.
+# `secrets` and `containers` deploy no configuration: Doppler and Podman run
+# on their own defaults, and their state is machine-local.
 capability_packages() {
   case "$1" in
   common) printf '%s\n' shell starship zsh mise nexus ;;
   operator) printf '%s\n' mise-operator nvim git tmux ;;
+  secrets | containers) ;;
   *) return 1 ;;
   esac
 }
@@ -72,6 +77,8 @@ capability_apt() {
   case "$1" in
   common) printf '%s\n' git stow zsh ca-certificates ;;
   operator) printf '%s\n' build-essential tmux ncdu ;;
+  secrets) printf '%s\n' doppler ;; # from Doppler's own signed apt repository
+  containers) printf '%s\n' podman uidmap passt dbus-user-session ;;
   esac
 }
 
@@ -236,6 +243,7 @@ host_help() {
     "    identity = wsl" \
     "    capabilities = common" \
     "" \
+    "Capabilities: $KNOWN_CAPABILITIES (common is required)." \
     "Each key may appear once. Identities are listed by: sh $(tilde "$APPLY")" >&2
 }
 
@@ -615,10 +623,145 @@ report_prereqs() { # warn | fail
   missing)
     "$1" "system packages are not installed: ${PREREQ_MISSING[*]}"
     detail "install (needs root; Nexus never does this itself): sudo apt-get install --no-upgrade ${PREREQ_MISSING[*]}"
+    if [[ " ${PREREQ_MISSING[*]} " == *" doppler "* ]]; then
+      detail "doppler comes from Doppler's own signed apt repository: bootstrap.sh sets it up (README: Secrets)"
+    fi
     ;;
   unverified)
     "$1" "system packages not verified: dpkg-query is not available (wanted: ${PREREQ_WANTED[*]})"
     ;;
+  esac
+}
+
+# ── Readiness of the secrets and containers capabilities ──────────────
+#
+# These checks are local, read-only and need no network. They establish that
+# the tools are installed, start, and have what a rootless runtime needs.
+# They never fetch a secret, read a token, pull an image, start a container,
+# or let Podman create its storage. What they therefore do NOT establish
+# (Doppler authentication and access, a working container runtime) is said
+# in the output and verified by the explicit scripts under tests/smoke/.
+
+READY_FAIL=() READY_WARN=() READY_OK=() READY_NOTE=()
+READY_SUMMARY=""
+SUBID_DIR="${NEXUS_SUBID_DIR:-/etc}" # where subuid and subgid live
+
+ready_reset() { READY_FAIL=() READY_WARN=() READY_OK=() READY_NOTE=() READY_SUMMARY=""; }
+
+# First line a command prints, or nothing when it is missing, fails or hangs.
+probe_version() { # command arguments...
+  type -P "$1" >/dev/null || return 1
+  local out
+  out="$(cd / && timeout 10 "$@" 2>/dev/null </dev/null | head -n 1)" || return 1
+  [[ -n "$out" ]] && printf '%s' "$out"
+}
+
+load_ready_secrets() {
+  ready_reset
+  local version
+  if ! type -P doppler >/dev/null; then
+    READY_FAIL+=("doppler is not on PATH")
+    return
+  fi
+  # `--version` is answered locally; the update check is switched off for it.
+  if version="$(DOPPLER_ENABLE_VERSION_CHECK=false probe_version doppler --version --no-check-version)"; then
+    version="${version#v}"
+    READY_OK+=("doppler $version runs: $(tilde "$(type -P doppler)")$(package_owner "$(type -P doppler)")")
+    READY_SUMMARY="doppler $version · authentication and access are not checked here"
+  else
+    READY_FAIL+=("doppler is installed but does not run: $(tilde "$(type -P doppler)")")
+    return
+  fi
+  if [[ -n "${DOPPLER_TOKEN:-}" ]]; then
+    READY_WARN+=("DOPPLER_TOKEN is set in this shell's environment: every program started here inherits that credential")
+  fi
+  READY_NOTE+=("not checked here: authentication, project access and secret injection (they need the network and your credential)")
+  READY_NOTE+=("verify explicitly: doppler me · tests/smoke/doppler.sh")
+}
+
+# Total size of the subordinate ID ranges of this user; fails when the file
+# cannot be read (which is "unverified", not "none").
+subid_count() { # file
+  local name count total=0 me uid
+  [[ -r "$1" ]] || return 1
+  me="$(id -un)" uid="$(id -u)"
+  while IFS=: read -r name _ count || [[ -n "$name" ]]; do
+    [[ "$name" == "$me" || "$name" == "$uid" ]] || continue
+    [[ "$count" =~ ^[0-9]+$ ]] && total=$((total + count))
+  done <"$1"
+  printf '%s' "$total"
+}
+
+load_ready_containers() {
+  ready_reset
+  local version kind n bin missing=() fstype dir docker
+  if ! type -P podman >/dev/null; then
+    READY_FAIL+=("podman is not on PATH")
+    return
+  fi
+  if version="$(probe_version podman --version)"; then
+    version="${version##* }"
+    READY_OK+=("podman $version runs: $(tilde "$(type -P podman)")$(package_owner "$(type -P podman)")")
+  else
+    READY_FAIL+=("podman is installed but does not run: $(tilde "$(type -P podman)")")
+    return
+  fi
+
+  for bin in newuidmap newgidmap; do type -P "$bin" >/dev/null || missing+=("$bin"); done
+  if [[ "${#missing[@]}" -gt 0 ]]; then
+    READY_FAIL+=("${missing[*]} not on PATH (package uidmap): rootless containers cannot map more than one user")
+  fi
+  for kind in subuid subgid; do
+    if ! n="$(subid_count "$SUBID_DIR/$kind")"; then
+      READY_FAIL+=("not verified: $SUBID_DIR/$kind cannot be read")
+    elif [[ "$n" -lt 65536 ]]; then
+      READY_FAIL+=("$SUBID_DIR/$kind gives $(id -un) $n subordinate IDs; rootless Podman needs 65536 (see README: Containers)")
+    fi
+  done
+  if [[ ! -r /proc/sys/user/max_user_namespaces ]]; then
+    READY_FAIL+=("not verified: user namespace support (/proc/sys/user/max_user_namespaces cannot be read)")
+  elif [[ "$(</proc/sys/user/max_user_namespaces)" -eq 0 ]] ||
+    [[ -r /proc/sys/kernel/unprivileged_userns_clone && "$(</proc/sys/kernel/unprivileged_userns_clone)" -eq 0 ]]; then
+    READY_FAIL+=("unprivileged user namespaces are disabled by the kernel configuration")
+  fi
+  if [[ "${#READY_FAIL[@]}" -eq 0 ]]; then
+    READY_OK+=("rootless prerequisites: newuidmap, newgidmap, 65536+ subordinate UIDs and GIDs, user namespaces")
+  fi
+
+  type -P pasta >/dev/null || READY_WARN+=("pasta is not on PATH (package passt): rootless containers would have no default network")
+  if [[ "$(stat -f -c %T /sys/fs/cgroup 2>/dev/null)" != cgroup2fs ]]; then
+    READY_WARN+=("cgroup v2 is not mounted at /sys/fs/cgroup: resource limits will not apply to rootless containers")
+  fi
+  if [[ -z "${XDG_RUNTIME_DIR:-}" || ! -d "${XDG_RUNTIME_DIR:-}" || ! -w "${XDG_RUNTIME_DIR:-}" ]]; then
+    READY_WARN+=("XDG_RUNTIME_DIR is not a writable directory in this shell: Podman would fall back to /tmp (no login session?)")
+  elif [[ ! -S "$XDG_RUNTIME_DIR/bus" ]]; then
+    READY_WARN+=("no user D-Bus session at \$XDG_RUNTIME_DIR/bus: Podman falls back from the systemd cgroup manager to cgroupfs (log in again after installing dbus-user-session)")
+  fi
+  dir="$DATA_HOME"
+  while [[ ! -e "$dir" && "$dir" == */* ]]; do dir="${dir%/*}"; done
+  fstype="$(stat -f -c %T "${dir:-/}" 2>/dev/null || true)"
+  case "$fstype" in
+  v9fs | 9p | drvfs | fuseblk | ntfs | msdos | vfat | cifs | smb2 | nfs)
+    READY_WARN+=("container storage ($(tilde "$DATA_HOME")/containers) would be on a $fstype filesystem: keep it on a native Linux filesystem")
+    ;;
+  esac
+  # Docker must stay Docker.
+  docker="$(type -P docker 2>/dev/null || true)"
+  if [[ -n "$docker" && "$(readlink -f "$docker")" == *podman* ]]; then
+    READY_WARN+=("the docker command resolves to Podman ($(tilde "$docker")): Docker and Podman are meant to stay separate here")
+  fi
+  if [[ "${DOCKER_HOST:-}" == *podman* ]]; then
+    READY_WARN+=("DOCKER_HOST points at a Podman socket: Docker and Podman are meant to stay separate here")
+  fi
+  READY_SUMMARY="podman $version · rootless prerequisites in place · runtime not exercised here"
+  READY_NOTE+=("not checked here: that containers actually run (storage, networking, image pulls); nothing is started by this command")
+  READY_NOTE+=("verify explicitly: tests/smoke/podman.sh")
+}
+
+load_ready() { # capability
+  case "$1" in
+  secrets) load_ready_secrets ;;
+  containers) load_ready_containers ;;
   esac
 }
 
@@ -1212,6 +1355,18 @@ cmd_status() {
       field editor "${C_WARN}$ED_TEXT${C_RESET} · run: nexus sync"
     fi
   fi
+  for tool in secrets containers; do
+    has_capability "$tool" || continue
+    load_ready "$tool"
+    if [[ "${#READY_FAIL[@]}" -gt 0 ]]; then
+      attention=1
+      field "$tool" "${C_FAIL}${READY_FAIL[0]}${C_RESET} · run: nexus doctor"
+    elif [[ "${#READY_WARN[@]}" -gt 0 ]]; then
+      field "$tool" "$READY_SUMMARY · ${C_WARN}$(plural "${#READY_WARN[@]}" warning)${C_RESET}, see: nexus doctor"
+    else
+      field "$tool" "$READY_SUMMARY"
+    fi
+  done
   load_prereqs
   case "$PREREQ_STATE" in
   ok) field system "$(plural "${#PREREQ_WANTED[@]}" package) installed: ${PREREQ_WANTED[*]}" ;;
@@ -1317,6 +1472,8 @@ cmd_doctor() {
   doctor_identity
   doctor_tools
   has_capability operator && doctor_operator
+  has_capability secrets && doctor_ready secrets "Secrets (Doppler): local readiness"
+  has_capability containers && doctor_ready containers "Containers (rootless Podman): local readiness"
   doctor_shell
 
   gap
@@ -1376,13 +1533,13 @@ doctor_foundation() {
     warn "second mise installation: $(tilde "$path")$(package_owner "$path") · keep one"
   done
 
-  if has_capability operator; then
-    load_prereqs
-    if [[ "$PREREQ_STATE" == ok ]]; then
-      ok "operator system packages: ${PREREQ_WANTED[*]}"
-    else
-      report_prereqs fail
-    fi
+  load_prereqs
+  if [[ "$PREREQ_STATE" == ok ]]; then
+    for path in "${HOST_CAPABILITIES[@]}"; do
+      [[ "$path" == common ]] || ok "$path system packages: $(capability_apt "$path" | tr '\n' ' ')"
+    done
+  else
+    report_prereqs fail
   fi
 }
 
@@ -1513,6 +1670,16 @@ doctor_tools() {
   done
 
   note_other_copies ", unused while mise is active" || true
+}
+
+doctor_ready() { # capability, section title
+  section "$2"
+  local line
+  load_ready "$1"
+  for line in "${READY_OK[@]}"; do ok "$line"; done
+  for line in "${READY_FAIL[@]}"; do fail "$line"; done
+  for line in "${READY_WARN[@]}"; do warn "$line"; done
+  for line in "${READY_NOTE[@]}"; do note "$line"; done
 }
 
 # shellcheck disable=SC2088  # "~" in these messages is display text
@@ -1825,6 +1992,17 @@ sync_preflight() {
   fi
   load_prereqs
   report_prereqs warn
+  # Nothing is deployed for these capabilities; sync only passes on whether
+  # their local prerequisites are in place.
+  for tool in secrets containers; do
+    has_capability "$tool" || continue
+    load_ready "$tool"
+    if [[ "${#READY_FAIL[@]}" -gt 0 ]]; then
+      warn "$tool: not ready: ${READY_FAIL[0]} · run: nexus doctor"
+    else
+      ok "$tool: ${READY_SUMMARY%% ·*}, local prerequisites in place"
+    fi
+  done
 }
 
 sync_links() { # dry
@@ -2063,8 +2241,12 @@ never as healthy.
 Exit status: 0 when everything is in place (warnings allowed), 1 when a tool
 has a problem or could not be verified, links are pending or blocked, the
 prompt identity is not current, editor plugins are not at locked commits, an
-editor operation was interrupted, or a system package the enabled
-capabilities need is missing or could not be checked.
+editor operation was interrupted, a system package the enabled capabilities
+need is missing or could not be checked, or the local prerequisites of the
+secrets or containers capability are not in place.
+
+The secrets and containers lines describe local readiness only. Nothing here
+contacts Doppler, reads a credential, pulls an image or starts a container.
 EOF
 }
 
@@ -2073,7 +2255,11 @@ usage_doctor() {
 Usage: nexus doctor
 
 Check the foundation, repository, lockfile, configuration links, prompt
-identity, managed tools and shell hooks. Read-only.
+identity, managed tools and shell hooks and, where enabled, the local
+prerequisites of the secrets (Doppler) and containers (rootless Podman)
+capabilities. Read-only and offline: no secret is fetched, no credential is
+read, no image is pulled and no container is started. Authentication and a
+working runtime are verified by the scripts under tests/smoke/.
 
   ✓ healthy    ! warning (worth a look)    ✗ problem (Nexus-owned, actionable)
   · information about software Nexus does not manage

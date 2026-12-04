@@ -1670,6 +1670,420 @@ def test_pull(fx, R):
             r.returncode == 1 and "no upstream" in r.stdout, r.stdout + r.stderr)
 
 
+def test_capabilities(fx, R):
+    """The secrets and containers capabilities: selection, local readiness, and nothing run by diagnostics."""
+    NEW = ("doppler", "podman", "uidmap", "passt", "dbus-user-session")
+    passthrough = '*) exec /usr/bin/dpkg-query "$@";; esac'
+    glob = lambda names: "|".join(f'"-W "*{n}' for n in names)
+    have = fx.fake_bin("dpkg-query", f'case "$*" in {glob(("build-essential", "tmux", "ncdu") + NEW)}) printf "ii ";; ' + passthrough)
+    d = fx.root / "fake-dpkg-none"
+    d.mkdir()
+    (d / "dpkg-query").write_text(f'#!/bin/sh\ncase "$*" in {glob(("build-essential", "tmux", "ncdu"))}) printf "ii ";; '
+                                  f'{glob(NEW)}) exit 1;; {passthrough}\n')
+    (d / "dpkg-query").chmod(0o755)
+    calls = fx.root / "b2-calls.log"
+    tools = fx.root / "fake-b2"
+    tools.mkdir()
+    for name, version in (("podman", "podman version 5.4.2"), ("doppler", "v3.77.1")):
+        (tools / name).write_text(f'#!/bin/sh\nprintf \'{name} %s\\n\' "$*" >>"{calls}"\n'
+                                  f'case "$1" in --version) echo "{version}";; *) exit 99;; esac\n')
+    for name in ("newuidmap", "newgidmap", "pasta"):
+        (tools / name).write_text("#!/bin/sh\nexit 0\n")
+    for f in tools.iterdir():
+        f.chmod(0o755)
+    me = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
+    subid = fx.root / "subid"
+    subid.mkdir()
+    for kind in ("subuid", "subgid"):
+        (subid / kind).write_text(f"someone-else:100000:65536\n{me}:165536:65536\n")
+    bare = fx.path_without("podman", "doppler", "newuidmap", "newgidmap", "pasta", "dpkg-query", "docker")
+    ready = {"PATH": f"{have}:{tools}:{bare}", "NEXUS_SUBID_DIR": str(subid), "DOPPLER_TOKEN": None, "DOCKER_HOST": None}
+    absent = {"PATH": f"{d}:{bare}", "NEXUS_SUBID_DIR": str(subid)}
+    host = lambda caps: fx.write_host(f"identity = wsl\ncapabilities = {caps}\n")
+
+    # Selection.
+    host("secrets")
+    a = fx.run("status", **ready)
+    host("common secrets secrets")
+    b = fx.run("status", **ready)
+    host("common vault")
+    c = fx.run("status", **ready)
+    R.check("capabilities still need 'common', reject duplicates and unknown names, and list what is known",
+            a.returncode == 1 and "must include 'common'" in a.stderr and b.returncode == 1 and "more than once" in b.stderr
+            and c.returncode == 1 and "known: common operator secrets containers" in c.stderr, a.stderr + b.stderr + c.stderr)
+
+    host("common secrets")
+    s, dr = fx.run("status", **ready), fx.run("doctor", **ready)
+    R.show("status, common + secrets", s.stdout)
+    R.check("secrets alone (no operator, no containers): status exit 0 with a secrets line and no containers or editor line",
+            s.returncode == 0 and re.search(r"secrets\s+doppler 3\.77\.1 · authentication and access are not checked here", s.stdout)
+            and re.search(r"system\s+1 package installed: doppler", s.stdout)
+            and "containers " not in s.stdout and "editor " not in s.stdout and f"{N} in sync" in s.stdout, s.stdout + s.stderr)
+    R.check("doctor separates what it established (installed, runs) from what it did not (authentication, access, injection)",
+            dr.returncode == 0 and "secrets system packages: doppler" in dr.stdout and "doppler 3.77.1 runs" in dr.stdout
+            and "not checked here: authentication, project access and secret injection" in dr.stdout
+            and "tests/smoke/doppler.sh" in dr.stdout and "Containers" not in dr.stdout, dr.stdout)
+
+    host("common containers")
+    s, dr = fx.run("status", **ready), fx.run("doctor", **ready)
+    R.show("doctor, common + containers", dr.stdout)
+    R.check("containers alone: status exit 0 with a containers line and no secrets line",
+            s.returncode == 0
+            and re.search(r"containers podman 5\.4\.2 · rootless prerequisites in place · runtime not exercised here", s.stdout)
+            and "secrets " not in s.stdout and "doppler" not in s.stdout, s.stdout + s.stderr)
+    R.check("doctor reports package, CLI and rootless prerequisites separately, and says the runtime was not exercised",
+            dr.returncode == 0 and "containers system packages: podman uidmap passt dbus-user-session" in dr.stdout
+            and "podman 5.4.2 runs" in dr.stdout and "rootless prerequisites: newuidmap, newgidmap" in dr.stdout
+            and "not checked here: that containers actually run" in dr.stdout and "Secrets" not in dr.stdout, dr.stdout)
+
+    # All four together: nothing of the existing capabilities is disturbed.
+    host("common operator secrets containers")
+    lock_before, lazy_before = sha(fx.lock), sha(fx.repo / NVIM_LOCK)
+    calls.write_text("")
+    before = fx.snapshot()
+    s, dr, dry = fx.run("status", **ready), fx.run("doctor", **ready), fx.run("sync", "--dry-run", **ready)
+    R.show("status, all four capabilities", s.stdout)
+    total = N + len(OPERATOR_TOOLS)
+    R.check("all four capabilities: status exit 0 with tools, editor, secrets, containers and all 8 system packages",
+            s.returncode == 0 and f"{total} managed tools, {total} in sync" in s.stdout and "plugins at locked commits" in s.stdout
+            and "secrets " in s.stdout and "containers " in s.stdout and re.search(r"system\s+8 packages installed", s.stdout)
+            and dr.returncode == 0, s.stdout + dr.stdout)
+    R.check("the dry run reports both as locally ready and, like status and doctor, changes nothing",
+            dry.returncode == 0 and "secrets: doppler 3.77.1, local prerequisites in place" in dry.stdout
+            and "containers: podman 5.4.2, local prerequisites in place" in dry.stdout and fx.snapshot() == before,
+            dry.stdout + str(diff_state(before, fx.snapshot())))
+    y = fx.run("sync", **ready)
+    ran = sorted(set(calls.read_text().splitlines()))
+    R.check("status, doctor, the dry run and a real sync ran nothing but the two version queries: no secret fetch, no container",
+            y.returncode == 0 and ran == ["doppler --version --no-check-version", "podman --version"], (y.stdout + y.stderr, ran))
+    R.check("that sync deployed nothing for the new capabilities and left both lockfiles and the tree untouched",
+            sha(fx.lock) == lock_before and sha(fx.repo / NVIM_LOCK) == lazy_before
+            and git(fx.repo, "status", "--porcelain").stdout == "" and "9 packages already linked" in y.stdout
+            and not (fx.home / ".config/containers").exists() and not (fx.home / ".doppler").exists(), y.stdout)
+
+    # Not installed.
+    s, dr, y = fx.run("status", **absent), fx.run("doctor", **absent), fx.run("sync", **absent)
+    R.show("doctor, new packages missing", dr.stdout)
+    R.check("missing packages: status is not ready (exit 1) and names them with the apt command; the tools are still in sync",
+            s.returncode == 1 and re.search(r"system\s+not installed: doppler podman uidmap passt dbus-user-session", s.stdout)
+            and re.search(r"secrets\s+doppler is not on PATH", s.stdout) and re.search(r"containers podman is not on PATH", s.stdout)
+            and f"{total} in sync" in s.stdout and "not ready: system packages" in s.stdout, s.stdout)
+    R.check("missing packages: doctor exit 1, pointing at bootstrap for Doppler's repository; sync warns, never elevates, exit 0",
+            dr.returncode == 1 and "system packages are not installed: doppler podman" in dr.stdout
+            and "bootstrap.sh sets it up" in dr.stdout and y.returncode == 0 and "secrets: not ready" in y.stdout
+            and "containers: not ready" in y.stdout and "sudo apt-get install --no-upgrade doppler" in y.stdout
+            and re.search(r"in sync, \d+ warnings", y.stdout), dr.stdout + y.stdout)
+
+    # Inspection mechanisms that are not available are never "healthy".
+    nodpkg = dict(ready, PATH=f"{tools}:{bare}")
+    s, dr = fx.run("status", **nodpkg), fx.run("doctor", **nodpkg)
+    R.check("without dpkg-query the new packages are 'not verified' (status and doctor exit 1), though both CLIs run",
+            s.returncode == 1 and "not verified: dpkg-query is not available" in s.stdout and "doppler 3.77.1" in s.stdout
+            and dr.returncode == 1 and "system packages not verified" in dr.stdout and "podman 5.4.2 runs" in dr.stdout, s.stdout + dr.stdout)
+    empty = fx.root / "subid-none"
+    empty.mkdir()
+    dr = fx.run("doctor", **dict(ready, NEXUS_SUBID_DIR=str(empty)))
+    (empty / "subuid").write_text("someone-else:100000:65536\n")
+    (empty / "subgid").write_text(f"{me}:100000:1000\n")
+    s, d2 = fx.run("status", **dict(ready, NEXUS_SUBID_DIR=str(empty))), fx.run("doctor", **dict(ready, NEXUS_SUBID_DIR=str(empty)))
+    R.check("unreadable subuid/subgid files are 'not verified', and missing or short ranges are a problem (exit 1)",
+            dr.returncode == 1 and dr.stdout.count("not verified: ") == 2 and "subuid cannot be read" in dr.stdout
+            and s.returncode == 1 and d2.returncode == 1 and f"subuid gives {me} 0 subordinate IDs" in d2.stdout
+            and f"subgid gives {me} 1000 subordinate IDs" in d2.stdout and "rootless prerequisites:" not in d2.stdout,
+            dr.stdout + d2.stdout)
+    nomap = fx.root / "fake-b2-nomap"
+    nomap.mkdir()
+    for name in ("podman", "doppler", "pasta"):
+        os.symlink(tools / name, nomap / name)
+    broken = fx.root / "fake-b2-broken"
+    broken.mkdir()
+    for name in ("podman", "newuidmap", "newgidmap", "pasta"):
+        os.symlink(tools / name, broken / name)
+    (broken / "doppler").write_text("#!/bin/sh\nexit 1\n")
+    (broken / "doppler").chmod(0o755)
+    d1 = fx.run("doctor", **dict(ready, PATH=f"{have}:{nomap}:{bare}"))
+    d2 = fx.run("doctor", **dict(ready, PATH=f"{have}:{broken}:{bare}"))
+    R.check("installed is not the same as working: missing newuidmap/newgidmap and a doppler that does not start are problems",
+            d1.returncode == 1 and "newuidmap newgidmap not on PATH (package uidmap)" in d1.stdout
+            and d2.returncode == 1 and "doppler is installed but does not run" in d2.stdout
+            and "podman 5.4.2 runs" in d2.stdout, d1.stdout + d2.stdout)
+    token = "dp.st.synthetic-not-a-real-token"
+    s, dr = fx.run("status", **dict(ready, DOPPLER_TOKEN=token)), fx.run("doctor", **dict(ready, DOPPLER_TOKEN=token))
+    R.check("an inherited DOPPLER_TOKEN is a doctor warning, and its value is never printed",
+            s.returncode == 0 and dr.returncode == 0 and "DOPPLER_TOKEN is set in this shell's environment" in dr.stdout
+            and token not in s.stdout + s.stderr + dr.stdout + dr.stderr, dr.stdout)
+
+    # Deselection removes nothing and reports nothing.
+    host("common")
+    s, dr = fx.run("status", **absent), fx.run("doctor", **absent)
+    R.check("back to common only: no secrets, containers or system lines, and status and doctor succeed",
+            s.returncode == 0 and dr.returncode == 0 and not re.search(r"^│ (secrets|containers|system)", s.stdout, re.M)
+            and "Containers (" not in dr.stdout and "Secrets (" not in dr.stdout and "system packages" not in dr.stdout,
+            s.stdout + dr.stdout)
+
+    # Bootstrap plans.
+    script, fresh = fx.repo / "bootstrap.sh", fx.root / "home-b2-bootstrap"
+    fresh.mkdir()
+    empty = fx.root / "apt-empty"  # no Doppler repository yet, independent of this host's /etc/apt
+    for d in ("etc/apt/sources.list.d", "usr/share/keyrings"):
+        (empty / d).mkdir(parents=True)
+    plan = lambda caps: subprocess.run([str(script), "--dry-run", "--identity", "wsl", "--capabilities", caps,
+                                        "--apt-root", str(empty)],
+                                       env=fx.env(HOME=str(fresh), PATH=absent["PATH"]), capture_output=True, text=True)
+    both, only_c, only_s, common, bad = (plan("common secrets containers"), plan("common containers"), plan("common secrets"),
+                                         plan("common"), plan("common vault"))
+    R.show("bootstrap --dry-run, common secrets containers", both.stdout + both.stderr)
+    R.check("bootstrap plans the containers packages and Doppler from its own repository, and writes nothing in a dry run",
+            both.returncode == 0 and "podman uidmap passt dbus-user-session" in both.stdout
+            and "sudo apt-get install --no-upgrade -y doppler" in both.stdout
+            and "capabilities 'common secrets containers'" in both.stdout and "build-essential" not in both.stdout
+            and "apt-key" not in both.stdout and not list(fresh.iterdir()), both.stdout + both.stderr)
+    R.check("the capabilities are independent in bootstrap: containers without Doppler, secrets without Podman, common with neither",
+            only_c.returncode == 0 and "-y podman uidmap" in only_c.stdout and "-y doppler" not in only_c.stdout
+            and only_s.returncode == 0 and "-y doppler" in only_s.stdout and "podman uidmap" not in only_s.stdout
+            and common.returncode == 0 and "podman uidmap" not in common.stdout and "-y doppler" not in common.stdout
+            and "sudo" not in common.stdout
+            and bad.returncode == 1 and "known: common operator secrets containers" in bad.stderr,
+            only_c.stdout + only_s.stdout + common.stdout + bad.stderr)
+
+
+def test_doppler_trust(fx, R):
+    """Doppler: bootstrap trusts only the approved repository and stages the key privately; the write smoke test reaches only its own target."""
+    import base64
+    script = fx.repo / "bootstrap.sh"
+    asc = (fx.repo / "tests/fixtures/doppler-archive-keyring.asc").read_bytes()
+    lines = asc.decode().splitlines()
+    gpg = base64.b64decode("".join(l for l in lines[lines.index("") + 1:]
+                                   if l and not l.startswith(("-----", "="))))
+    R.check("the key fixture is the pinned key, in both armored and dearmored form",
+            hashlib.sha256(asc).hexdigest().startswith("7b9552d5") and hashlib.sha256(gpg).hexdigest().startswith("d9405282"))
+    repo_line = "https://packages.doppler.com/public/cli/deb/debian any-version main"
+    approved = {k: f"deb [signed-by=/usr/share/keyrings/doppler-archive-keyring.{k}] {repo_line}\n" for k in ("asc", "gpg")}
+    LIST = "etc/apt/sources.list.d/doppler-cli.list"
+
+    fakes = fx.root / "fake-doppler-trust"
+    fakes.mkdir()
+    sudo_log, curl_log, tmp = fx.root / "trust-sudo.log", fx.root / "trust-curl.log", fx.root / "trust-tmp"
+    tmp.mkdir()
+    for name, body in (
+        ("sudo", f'echo "$*" >>"{sudo_log}"\n'),
+        ("curl", f'out=""\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done\n'
+                 f'stat -c "%u %a %n" "$(dirname "$out")" >>"{curl_log}"\n'
+                 '[ -n "$FAKE_TERM" ] && kill -TERM $PPID\ncp "$FAKE_KEY" "$out"\n'),
+        ("dpkg-query", 'case "$*" in *doppler*) [ -n "$FAKE_DOPPLER_INSTALLED" ] && printf "ii " || exit 1;; *) printf "ii ";; esac\n'),
+    ):
+        (fakes / name).write_text("#!/bin/sh\n" + body)
+        (fakes / name).chmod(0o755)
+    good_key, bad_key = fx.root / "good.asc", fx.root / "bad.asc"
+    good_key.write_bytes(asc)
+    bad_key.write_bytes(asc.replace(b"Version: GnuPG v2", b"Version: GnuPG v3"))
+    home = fx.root / "home-doppler-trust"
+    home.mkdir()
+    n = [0]
+
+    def root(files=(), keys=()):
+        n[0] += 1
+        r = fx.root / f"apt-{n[0]}"
+        for d in ("etc/apt/sources.list.d", "usr/share/keyrings"):
+            (r / d).mkdir(parents=True)
+        for rel, text in files:
+            (r / rel).write_text(text)
+        for k in keys:
+            (r / f"usr/share/keyrings/doppler-archive-keyring.{k}").write_bytes(asc if k == "asc" else gpg)
+        return r
+
+    def boot(r, dry=True, installed=False, key=good_key, **extra):
+        for f in (sudo_log, curl_log):
+            f.unlink(missing_ok=True)
+        env = fx.env(HOME=str(home), PATH=f"{fakes}:{BASE_PATH}", TMPDIR=str(tmp), FAKE_KEY=str(key),
+                     FAKE_DOPPLER_INSTALLED="1" if installed else None, **extra)
+        args = [str(script), "--identity", "wsl", "--capabilities", "common secrets", "--apt-root", str(r)]
+        return subprocess.run(args + (["--dry-run"] if dry else ["--yes"]), env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=60)
+
+    def tree(r):
+        return sorted((str(p.relative_to(r)), p.read_bytes() if p.is_file() else b"") for p in r.rglob("*"))
+
+    # Existing definitions that are accepted.
+    a, g = boot(root([(LIST, approved["asc"])], ["asc"])), boot(root([(LIST, approved["gpg"])], ["gpg"]))
+    R.show("bootstrap, approved dearmored definition", g.stdout)
+    R.check("the approved definition with the armored or the dearmored key is verified, and only doppler is installed",
+            all(x.returncode == 0 and "configured and verified: /etc/apt/sources.list.d/doppler-cli.list" in x.stdout
+                and "sudo apt-get install --no-upgrade -y doppler" in x.stdout and "install -m 0644" not in x.stdout
+                for x in (a, g)), a.stdout + a.stderr + g.stdout + g.stderr)
+    i = boot(root([("etc/apt/sources.list", approved["gpg"])], ["gpg"]), installed=True)
+    R.check("doppler installed with the approved definition (here in sources.list): verified, nothing to do",
+            i.returncode == 0 and "installed (repository verified: /etc/apt/sources.list)" in i.stdout
+            and "sudo" not in i.stdout, i.stdout + i.stderr)
+
+    # Nothing active: the repository is added. Comments and disabled files are not definitions.
+    none = boot(root())
+    R.check("no definition: the plan adds the repository from a private staging directory, then installs",
+            none.returncode == 0 and "will be added, trusted by its own key only" in none.stdout
+            and "sudo install -m 0644 <private staging directory>/key.asc" in none.stdout
+            and "/usr/share/keyrings/doppler-archive-keyring.asc" in none.stdout, none.stdout + none.stderr)
+    c = boot(root([("etc/apt/sources.list", "# " + approved["asc"])]))
+    d = boot(root([(LIST + ".disabled", approved["asc"]), ("etc/apt/sources.list.d/doppler.list.save", approved["asc"])]))
+    R.check("a commented-out line and disabled or saved files are not taken for an active definition",
+            all(x.returncode == 0 and "will be added" in x.stdout and "configured and verified" not in x.stdout for x in (c, d)),
+            c.stdout + c.stderr + d.stdout + d.stderr)
+    keep = boot(root([(LIST, "# " + approved["asc"])]))
+    R.check("an existing doppler-cli.list with no active definition is refused, not overwritten",
+            keep.returncode == 1 and "already exists but defines no active Doppler repository" in keep.stderr
+            and "Nothing was changed" in keep.stderr, keep.stdout + keep.stderr)
+
+    # Definitions that are refused, each before anything runs.
+    refused = {
+        "trusted=yes": (root([(LIST, f"deb [trusted=yes] http://packages.doppler.com/public/cli/deb/debian any-version main\n")]),
+                        "overrides apt's signature checking"),
+        "no signed-by": (root([(LIST, f"deb {repo_line}\n")], ["asc"]), "unexpected definition"),
+        "plain http": (root([(LIST, approved["asc"].replace("https:", "http:"))], ["asc"]), "unexpected definition"),
+        "missing key": (root([(LIST, approved["gpg"])]), "doppler-archive-keyring.gpg is missing"),
+        "wrong key": (root([(LIST, approved["asc"])], ["gpg"]), "doppler-archive-keyring.asc is missing"),
+        "mismatched key": (root([(LIST, approved["gpg"])]), "does not match the checksum pinned"),
+        "duplicate": (root([(LIST, approved["asc"]), ("etc/apt/sources.list", approved["asc"])], ["asc"]), "defined 2 times"),
+        "deb822 conflict": (root([(LIST, approved["asc"]), ("etc/apt/sources.list.d/doppler.sources",
+                                  "Types: deb\nURIs: https://packages.doppler.com/public/cli/deb/debian\n")], ["asc"]),
+                            "defined 2 times"),
+        "deb822 only": (root([("etc/apt/sources.list.d/doppler.sources",
+                              "Types: deb\nURIs: https://packages.doppler.com/public/cli/deb/debian\n")]), "Deb822"),
+    }
+    (refused["mismatched key"][0] / "usr/share/keyrings/doppler-archive-keyring.gpg").write_bytes(gpg[:-1] + b"\0")
+    writable = root([(LIST, approved["asc"])], ["asc"])
+    (writable / LIST).chmod(0o666)
+    refused["writable source"] = (writable, "is writable by users other than its owner")
+    loose = root([(LIST, approved["asc"])], ["asc"])
+    (loose / "usr/share/keyrings").chmod(0o777)
+    refused["writable key directory"] = (loose, "/usr/share/keyrings is writable by users other than its owner")
+    link = root([(LIST, approved["asc"])])
+    (fx.root / "elsewhere.asc").write_bytes(asc)
+    os.symlink(fx.root / "elsewhere.asc", link / "usr/share/keyrings/doppler-archive-keyring.asc")
+    refused["symlinked key"] = (link, "is a symbolic link")
+    unreadable = root([(LIST, approved["asc"])], ["asc"])
+    (unreadable / LIST).chmod(0o000)
+    refused["unreadable source"] = (unreadable, "cannot be read")
+    bad = {}
+    for label, (r, why) in refused.items():
+        x = boot(r)
+        if not (x.returncode == 1 and why in x.stderr and "Nothing was changed" in x.stderr
+                and "These commands need elevated privileges" not in x.stdout):
+            bad[label] = x.stdout + x.stderr
+    (unreadable / LIST).chmod(0o644)
+    R.check(f"refused with the reason and what to do, before any plan: {', '.join(refused)}", not bad, bad)
+    inst = boot(root([(LIST, f"deb [arch=amd64 signed-by=/usr/share/keyrings/doppler-archive-keyring.gpg] {repo_line}\n")], ["gpg"]),
+                installed=True)
+    R.check("an unexpected definition is refused even when doppler is already installed",
+            inst.returncode == 1 and "unexpected definition" in inst.stderr, inst.stdout + inst.stderr)
+    r = refused["trusted=yes"][0]
+    before = tree(r)
+    x = boot(r, dry=False)
+    R.check("a refused definition stops a real run before any download, sudo or file change",
+            x.returncode == 1 and not sudo_log.exists() and not curl_log.exists() and tree(r) == before
+            and "→" not in x.stdout, x.stdout + x.stderr)
+
+    # Staging and installing the key (fixture root: files are copied without sudo, apt is not run).
+    r = root()
+    x = boot(r, dry=False)
+    R.show("bootstrap --apt-root, adding the repository", x.stdout + x.stderr)
+    staged = curl_log.read_text().rstrip("\n").split(" ", 2) if curl_log.exists() else []
+    first = staged[2] if len(staged) == 3 else ""
+    key_file, list_file = r / "usr/share/keyrings/doppler-archive-keyring.asc", r / LIST
+    R.check("the key is staged in a new private directory (mode 700, yours, random name) and removed afterwards",
+            x.returncode == 0 and staged[:2] == [str(os.getuid()), "700"]
+            and re.fullmatch(re.escape(str(tmp)) + r"/nexus-bootstrap-doppler\.[A-Za-z0-9]{10}", first)
+            and not os.path.exists(first) and not list(tmp.iterdir()), (x.stdout + x.stderr, staged, list(tmp.iterdir())))
+    R.check("the verified key and exactly the approved line are installed, then apt is left to the real run",
+            key_file.read_bytes() == asc and list_file.read_text() == approved["asc"]
+            and oct(key_file.stat().st_mode & 0o777) == "0o644" and oct(list_file.stat().st_mode & 0o777) == "0o644"
+            and "→ not run (--apt-root): sudo apt-get install --no-upgrade -y doppler" in x.stdout
+            and "Doppler repository key verified" in x.stdout and not sudo_log.exists(), x.stdout + x.stderr)
+    again = boot(r)
+    x2 = boot(root(), dry=False)
+    second = (curl_log.read_text().rstrip("\n").split(" ", 2) + ["", "", ""])[2]
+    R.check("what it installed is then accepted as the approved definition, and each run stages in a new directory",
+            again.returncode == 0 and "configured and verified" in again.stdout and second and second != first,
+            again.stdout + again.stderr + x2.stdout)
+    r = root()
+    x = boot(r, dry=False, key=bad_key)
+    R.check("a key that does not match the pinned checksum: refused, nothing installed, staging removed",
+            x.returncode == 1 and "does not match the checksum pinned in bootstrap.sh" in x.stderr
+            and "key rotation note" in x.stderr and "Nothing was changed" in x.stderr
+            and not (r / LIST).exists() and not (r / "usr/share/keyrings/doppler-archive-keyring.asc").exists()
+            and not list(tmp.iterdir())
+            and "→ install" not in x.stdout, x.stdout + x.stderr)
+    r = root()
+    x = boot(r, dry=False, FAKE_TERM="1")
+    R.check("terminated while staging: the staging directory is removed and nothing is installed",
+            x.returncode == 143 and not list(tmp.iterdir()) and not (r / LIST).exists(), (x.returncode, x.stdout + x.stderr))
+    x = subprocess.run([str(script), "--dry-run", "--apt-root", "/"], env=fx.env(HOME=str(home)), capture_output=True, text=True)
+    R.check("--apt-root refuses / (it is a fixture switch, not a way to point at the real system)",
+            x.returncode == 1 and "other than /" in x.stderr, x.stderr)
+
+    # The write smoke test: fixed target, checked before anything is written.
+    smoke = fx.repo / "tests/smoke/doppler.sh"
+    dlog, mut = fx.root / "smoke-doppler.log", fx.root / "smoke-mutations.log"
+    fd = fx.root / "fake-smoke-doppler"
+    fd.mkdir()
+    (fd / "doppler").write_text(f'''#!/bin/sh
+printf '%s\\n' "$*" >>"{dlog}"
+case "$*" in
+*--version*) echo v3.77.1 ;;
+*" me --json"*) [ "$FAKE_FAIL" = me ] && exit 1; printf '{{"type":"%s"}}\\n' "${{FAKE_TYPE:-cli}}" ;;
+*" projects get "*) printf '{{"id":"%s","name":"%s"}}\\n' "${{FAKE_PROJECT:-nexus-b2-smoke}}" "${{FAKE_PROJECT:-nexus-b2-smoke}}" ;;
+*" configs get "*) printf '{{"name":"dev","project":"%s"}}\\n' "${{FAKE_PROJECT:-nexus-b2-smoke}}" ;;
+*" secrets "*--only-names*) [ "$FAKE_FAIL" = names ] && exit 1; printf '%s\\n' "$FAKE_NAMES" ;;
+*" secrets set "*) cat >/dev/null; echo set >>"{mut}" ;;
+*) exit 99 ;;
+esac
+''')
+    (fd / "doppler").chmod(0o755)
+    jq = shutil.which("jq")
+    reserved = '{"DOPPLER_CONFIG":{},"DOPPLER_ENVIRONMENT":{},"DOPPLER_PROJECT":{}'
+
+    def run_smoke(*args, **extra):
+        for f in (dlog, mut):
+            f.unlink(missing_ok=True)
+        env = fx.env(**{"PATH": f"{fd}:{os.path.dirname(jq or '/nonexistent')}:{BASE_PATH}",
+                        "FAKE_NAMES": reserved + ',"NEXUS_B2_CANARY":{}}', **extra})
+        x = subprocess.run([str(smoke), *args], env=env, cwd=str(fx.root), capture_output=True, text=True, timeout=60)
+        calls = dlog.read_text().splitlines() if dlog.exists() else []
+        return x, calls, mut.exists()
+
+    x, calls, wrote = run_smoke()
+    R.show("smoke test against stand-in doppler, approved target", x.stdout)
+    R.check("approved target: the identity, project, config and names are checked, then only the canary is written",
+            jq is not None and wrote and "PASS  authenticated with a personal CLI login from the root scope" in x.stdout
+            and "PASS  the project and config reached are exactly nexus-b2-smoke / dev" in x.stdout
+            and "PASS  the config holds no secret names besides NEXUS_B2_CANARY" in x.stdout
+            and any(c.endswith("secrets set NEXUS_B2_CANARY --project nexus-b2-smoke --config dev --silent") for c in calls),
+            (x.stdout + x.stderr, calls))
+    R.check("every doppler call uses only the root-scope login and ignores DOPPLER_* variables (--scope / --no-read-env)",
+            calls and all(c.startswith("--no-check-version --no-read-env --scope / ") for c in calls)
+            and all("--project nexus-b2-smoke" in c for c in calls if "--project" in c), calls)
+    x2, _, wrote2 = run_smoke(FAKE_NAMES=reserved + "}")
+    R.check("a config holding only Doppler's reserved names (first run) is accepted", wrote2, x2.stdout)
+    blocked = {
+        "--project prod": run_smoke("--project", "prod"),
+        "--config prd": run_smoke("--config", "prd"),
+        "DOPPLER_TOKEN in the environment": run_smoke(DOPPLER_TOKEN="dp.st.synthetic"),
+        "the canary already in the environment": run_smoke(NEXUS_B2_CANARY="x"),
+    }
+    R.check("overrides of the target and an inherited token or canary stop the test before doppler is called (exit 2)",
+            all(x.returncode == 2 and not calls and not wrote for x, calls, wrote in blocked.values()),
+            {k: (v[0].returncode, v[0].stderr, v[1]) for k, v in blocked.items()})
+    stopped = {
+        "unexpected names": (run_smoke(FAKE_NAMES=reserved + ',"NEXUS_B2_CANARY":{},"DATABASE_URL":{}}'), "unexpected names: DATABASE_URL"),
+        "names not readable": (run_smoke(FAKE_FAIL="names"), "could not list the secret names"),
+        "another project": (run_smoke(FAKE_PROJECT="production"), "could not establish that the target"),
+        "a service token": (run_smoke(FAKE_TYPE="service_token"), "not a personal CLI login"),
+        "not logged in": (run_smoke(FAKE_FAIL="me"), "not authenticated at the root scope"),
+    }
+    R.check("an unexpected name, an unreadable or different target, or the wrong credential: stopped, nothing written",
+            all(x.returncode == 1 and why in x.stdout and "stopped before writing anything" in x.stdout and not wrote
+                and not any(" set " in c for c in calls) for (x, calls, wrote), why in stopped.values()),
+            {k: (v[0][0].returncode, v[0][0].stdout) for k, v in stopped.items()})
+
+
 def test_bootstrap(fx, R):
     """bootstrap.sh plans without changing anything and delegates to nexus."""
     script = fx.repo / "bootstrap.sh"
@@ -1732,7 +2146,8 @@ TESTS = [test_basics, test_host_config, test_dry_run, test_conflict, test_overri
          test_sync, test_idempotent, test_active_path, test_color, test_identity_change,
          test_precedence, test_lockfile_checks, test_inventory_guard, test_unverified, test_corrupt,
          test_stow_diagnostics, test_hook_check, test_recovery, test_lock_ownership, test_shells,
-         test_operator, test_editor_safety, test_editor_lazyvim, test_update, test_pull, test_bootstrap]
+         test_operator, test_editor_safety, test_editor_lazyvim, test_update, test_pull, test_capabilities, test_doppler_trust,
+         test_bootstrap]
 # Tests before test_sync need no synced fixture; the rest build on it.
 NEEDS_SYNC = TESTS[TESTS.index(test_sync) + 1:]
 

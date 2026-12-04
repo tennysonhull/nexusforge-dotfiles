@@ -26,11 +26,11 @@ run() { # label command...
 
 static() {
   local rc=0
-  shellcheck -x bootstrap.sh tests/run-all.sh packages/nexus/.local/bin/nexus lib/update.bash || rc=1
+  shellcheck -x bootstrap.sh tests/run-all.sh tests/smoke/*.sh packages/nexus/.local/bin/nexus lib/update.bash || rc=1
   shellcheck -e SC1091 -s bash packages/shell/.config/nexus/init.bash || rc=1
   shellcheck -s sh packages/shell/.config/nexus/interactive.sh packages/shell/.config/shell/prompt.sh \
     packages/starship/.config/starship/nexus-apply.sh || rc=1
-  shfmt -d -i 2 bootstrap.sh tests/run-all.sh packages/nexus/.local/bin/nexus lib/update.bash || rc=1
+  shfmt -d -i 2 bootstrap.sh tests/run-all.sh tests/smoke/*.sh packages/nexus/.local/bin/nexus lib/update.bash || rc=1
   zsh -n packages/shell/.config/nexus/init.zsh packages/zsh/.zshrc packages/zsh/.config/zsh/transient-prompt.zsh || rc=1
   python3 -m py_compile tests/nexus-cli-test.py tests/nexus-prompt-test.py || rc=1
   git config -f packages/git/.config/git/nexus.gitconfig --list >/dev/null || rc=1

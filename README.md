@@ -8,13 +8,14 @@ source, GNU Stow deploys configuration, mise installs pinned tools, apt
 provides the system foundation. The `nexus` command ties them together and
 adds nothing those tools already do.
 
-Status: milestone **B1**, version 0.2.0 (common and operator capabilities, Debian on WSL). See
+Status: milestone **B2**, version 0.3.0 (common, operator, secrets and containers capabilities, Debian on WSL). See
 [Current limitations](#current-limitations).
 
 ## What it owns
 
 Every host has the `common` capability. Hosts I work on interactively add
-`operator`.
+`operator`. `secrets` (Doppler) and `containers` (rootless Podman) are
+optional and independent of `operator` and of each other.
 
 | Thing | Capability | Owner | Where it is declared |
 |---|---|---|---|
@@ -27,6 +28,13 @@ Every host has the `common` capability. Hosts I work on interactively add
 | Shared Git settings (included, never your identity) | operator | Stow package | `packages/git/.config/git/nexus.gitconfig` |
 | tmux configuration | operator | Stow package | `packages/tmux/.config/tmux/tmux.conf` |
 | build-essential, tmux, ncdu | operator | apt | `bootstrap.sh` |
+| Doppler CLI | secrets | apt, from Doppler's own signed repository | `bootstrap.sh` |
+| podman, uidmap, passt, dbus-user-session | containers | apt (Debian) | `bootstrap.sh` |
+
+For `secrets` and `containers` Nexus deploys no configuration and manages no
+state. It makes sure the packages are asked for, and reports whether the
+local prerequisites are in place. Doppler and Podman run on their own
+defaults.
 
 ## What it does not own
 
@@ -45,12 +53,18 @@ Every host has the `common` capability. Hosts I work on interactively add
 Versions move only through `nexus update`. Nexus never commits, pushes,
 deletes files, prunes old versions, or replaces a file it did not create.
 
+The future factory, not this repository, owns agent orchestration,
+execution identities, sandbox policy, service lifecycles, secret
+authorization and scoped injection, project environments and workload
+configuration. Nexus only establishes that the tools are present and usable
+by you.
+
 ## Supported environments
 
 | Environment | State |
 |---|---|
 | Debian 13 on WSL2 | in use, verified |
-| Debian 13, clean install / Skyforge | bootstrap path written, **not yet verified**; Skyforge will be the first independent deployment, after B1 |
+| Debian 13, clean install / Skyforge | bootstrap path written, **not yet verified**; Skyforge will be the first independent deployment; see [Deploying to Skyforge](#deploying-to-skyforge) |
 | Arch / Omarchy | not started |
 | arm64 | lockfile entries exist, **never executed** |
 
@@ -60,6 +74,7 @@ deletes files, prunes old versions, or replaces a file it did not create.
 git clone <this repository> ~/dotfiles
 ~/dotfiles/bootstrap.sh --identity wsl                                  # common only
 ~/dotfiles/bootstrap.sh --identity wsl --capabilities "common operator"  # with the operator tools
+~/dotfiles/bootstrap.sh --identity wsl --capabilities "common operator secrets containers"
 ```
 
 `bootstrap.sh` runs as your normal user. It lists any missing foundation
@@ -159,7 +174,10 @@ capabilities = common
 - `identity` selects the prompt glyph and accent: `wsl`, `skyforge`,
   `omarchy-laptop`, `omarchy-desktop`, `windows`. (`factory` was renamed
   `skyforge`; `nexus-apply.sh factory` still works for one release.)
-- `capabilities` selects what is deployed: `common`, or `common operator`.
+- `capabilities` selects what is deployed and checked: `common`, plus any of
+  `operator`, `secrets`, `containers`, in any combination. The three optional
+  ones are independent of each other. Selecting one grants no credential,
+  authorizes no workload and starts no service.
   `common` is always required. Removing a capability later removes nothing:
   links, tools and plugins stay, `nexus doctor` notes the leftover links and
   prints the `stow -D` command that removes them.
@@ -442,6 +460,306 @@ is idempotent. tmux reads `~/.tmux.conf` *instead of* this file when one
 exists: `nexus doctor` warns about a legacy `~/.tmux.conf` that does not
 source the shared configuration.
 
+## Secrets (Doppler)
+
+Doppler is the secrets provider for applications and infrastructure.
+(Bitwarden stays the human password manager; the two are unrelated here.)
+
+**Ownership.** The CLI is installed by apt from Doppler's own repository,
+trusted through its own key only (`signed-by`), never through a global key.
+mise can also install it, but only as a plain GitHub release download; apt
+gives a signed repository, the same owner on every Debian host, and updates
+together with the system (`sudo apt-get install --only-upgrade doppler`).
+Do not also install it through mise or `doppler update`.
+
+`bootstrap.sh` sets the repository up: it downloads the key as your normal
+user into a new private directory (`mktemp -d`, mode 700), refuses it unless
+it matches the checksum pinned in the script (fingerprint
+`BD8F 51EC 1320 748C ED4E 6E3B DE2A 7741 A397 C129`), and only then asks root
+to copy the key and the one-line source file and install the package. By
+hand, the equivalent is Doppler's documented procedure
+(<https://docs.doppler.com/docs/install-cli>).
+
+An existing definition is never taken on trust, whether or not `doppler` is
+already installed. Bootstrap reads `/etc/apt/sources.list` and every `.list`
+and `.sources` file in `/etc/apt/sources.list.d` (commented-out text and
+files apt ignores do not count) and accepts exactly one active definition, in
+one of two forms:
+
+```
+deb [signed-by=/usr/share/keyrings/doppler-archive-keyring.asc] https://packages.doppler.com/public/cli/deb/debian any-version main
+deb [signed-by=/usr/share/keyrings/doppler-archive-keyring.gpg] https://packages.doppler.com/public/cli/deb/debian any-version main
+```
+
+The first is what bootstrap writes; the second is Doppler's documented form
+(the WSL host has it). The source file and the keyring must be owned by root,
+writable by no one else, not symbolic links, and the keyring must match its
+pinned checksum (armored or dearmored). Anything else stops bootstrap before
+it changes anything, with the reason: `trusted=yes` or any other option, a
+missing or mismatched key, plain HTTP, two definitions, a Deb822 definition,
+or an existing `doppler-cli.list` or keyring it would otherwise overwrite.
+Bootstrap never repairs, replaces or removes an existing definition; fix it
+by hand as root and rerun.
+
+**Key rotation.** A reissued key (or a new expiry, 2031-04-15 today) changes
+its checksum, and bootstrap then refuses it. Verify the new key's fingerprint
+against Doppler's documentation, then update both `DOPPLER_KEY_SHA256` (the
+armored file as downloaded) and `DOPPLER_KEY_GPG_SHA256` (`gpg --dearmor` of
+it) in `bootstrap.sh`, and `tests/fixtures/doppler-archive-keyring.asc`.
+Hosts that already have the old key need it replaced by hand.
+
+**What Nexus checks, and what it does not.** Five things are different, and
+only the first two are checked by `status`, `doctor` and `sync`:
+
+| | Established by | Network | Reads your credential |
+|---|---|---|---|
+| 1. CLI installed (apt package) | `nexus status` / `doctor` | no | no |
+| 2. CLI runs (`doppler --version`) | `nexus status` / `doctor` | no | no |
+| 3. Authenticated | `doppler me`, or `tests/smoke/doppler.sh` | yes | yes (the CLI does) |
+| 4. A chosen project and config are readable | `tests/smoke/doppler.sh` | yes | yes |
+| 5. A secret reaches a child process | `tests/smoke/doppler.sh` | yes | yes |
+
+A machine that is not logged in is therefore healthy as far as Nexus is
+concerned: the lines say "authentication and access are not checked here".
+`doctor` warns if `DOPPLER_TOKEN` is set in the shell it runs in.
+
+**Authentication is yours.** `doppler login` opens a browser flow and stores
+a personal token: in the system keyring where one is available (the config
+file then holds only a reference to it), otherwise in plain text in
+`~/.doppler/.doppler.yaml` (mode 0600). That file is machine-local: it is not
+in this repository, is never copied between hosts, and Nexus never reads it.
+Personal logins belong on hosts you administer from (WSL), not on hosts that
+run workloads (see [Deploying to Skyforge](#deploying-to-skyforge)).
+`doppler logout` revokes the token server-side and removes it locally, or
+revoke it from the Doppler dashboard (Tokens) if the host is gone. Neither
+deletes fallback files already written on that host (below).
+
+**Conventions.**
+
+- *Select explicitly.* Name the project and config on the command:
+  `doppler run --project P --config C -- cmd`. A project may record its own
+  non-secret default with `doppler setup` (or a committed `doppler.yaml`
+  holding only project and config names); nothing is selected globally.
+- *No ambient token.* Never export `DOPPLER_TOKEN` from shell startup files:
+  every program started from that shell would inherit it.
+- *Services and agents get their own credentials.* A service token or
+  service account scoped to one config, created and revoked in Doppler,
+  delivered to that one process. Not your personal login, and not shared
+  between agents. Creating and distributing those belongs to the factory;
+  none exist yet.
+- *Keep values out of arguments and logs.* Use `doppler run -- cmd` (the
+  value arrives in the child's environment) and `doppler secrets set NAME`
+  with the value on stdin. Avoid `doppler secrets get --plain` in scripts,
+  `set NAME=value` on a command line, and `doppler secrets download` to
+  disk.
+- *Fallback files.* After a successful fetch `doppler run` writes an
+  encrypted copy under `~/.doppler/fallback/` and silently uses it when
+  Doppler cannot be reached. That is availability, not freshness: while
+  Doppler is unreachable, the old value of a rotated or removed secret is
+  still served from the file. The passphrase is derived from the token,
+  project and config, so the file protects against casual reading, not
+  against someone with your account on the machine. Revoking the token does
+  not delete existing files; the CLI only deletes one when a later online
+  fetch is refused (401/403/404). Use `--no-fallback` when the value must be
+  current (and to prove a fetch was remote), `--fallback-only` to work
+  deliberately offline, and `doppler run clean` (files older than 14 days;
+  `--all` for every file) to delete them.
+
+**Verifying for real.**
+
+```sh
+doppler login                              # on WSL only (your administration host), yours to run
+doppler projects create nexus-b2-smoke     # once per account
+tests/smoke/doppler.sh                     # 12 checks
+tests/smoke/doppler.sh --container         # plus the Podman hand-over, 16 checks
+```
+
+This is a write test for the trusted operator environment (WSL). Its target
+is fixed and cannot be changed: project `nexus-b2-smoke`, config `dev`, and
+one secret, `NEXUS_B2_CANARY`, which it **replaces with a fresh random value
+on every run**. Before writing, it stops (having written nothing) unless:
+
+- the credential is a personal CLI login at the root scope. Every call
+  passes `--scope /`, so a token that `doppler setup` scoped to the current
+  directory is never used, and `--no-read-env`, so no `DOPPLER_*` variable
+  is consulted; a `DOPPLER_TOKEN` in the shell stops the test outright;
+- the project and config it reaches are exactly `nexus-b2-smoke` / `dev`;
+- the config holds no secret names (names only are requested, never values)
+  besides the canary and Doppler's reserved `DOPPLER_PROJECT`,
+  `DOPPLER_CONFIG` and `DOPPLER_ENVIRONMENT`.
+
+It then requires `doppler run --no-fallback` to hand a child process exactly
+that value (compared by checksum, never printed), shows that the same
+command fails when Doppler is unreachable, and shows that a run which allows
+a fallback file succeeds offline. Its fallback file lives in a temporary
+directory that is removed; the CLI also leaves one small, non-secret
+`.metadata-*.json` in `~/.doppler/fallback/`. Skyforge gets a separate,
+read-only smoke test later (milestone C), not this one.
+
+## Containers (rootless Podman)
+
+Podman runs containers as your own user, without a daemon and without root.
+It is installed from Debian and used on its defaults: no Nexus-managed
+`containers.conf`, storage or network configuration.
+
+| Package | Why |
+|---|---|
+| `podman` | the engine (with `crun`, `conmon`, `netavark` as dependencies) |
+| `uidmap` | `newuidmap` / `newgidmap`, which give a container more than one user |
+| `passt` | `pasta`, the default rootless network |
+| `dbus-user-session` | a user D-Bus session, which the systemd cgroup manager needs |
+
+Deliberately not installed: `podman-docker`, `buildah`, `skopeo`,
+`podman-compose`, `slirp4netns`, `fuse-overlayfs` (the kernel's own overlay
+works rootless), `aardvark-dns` (name resolution *between* containers on a
+user-defined network; add it when something needs that) and `catatonit`
+(`--init` and pods). On WSL the four packages were installed with
+`--no-install-recommends`. `bootstrap.sh` installs with apt's default
+recommends, so on a fresh host Debian's recommends of `podman` also arrive
+(`buildah`, `catatonit`, `containers-storage`, `criu`, `slirp4netns` and
+what they recommend). They are harmless to rootless operation, but the two
+hosts will differ.
+
+**Prerequisites `nexus doctor` checks** (all local, nothing is started):
+
+- the packages, and that `podman --version` runs;
+- `newuidmap` and `newgidmap` on PATH;
+- at least 65536 subordinate UIDs and GIDs for you in `/etc/subuid` and
+  `/etc/subgid` (unreadable files are "not verified");
+- unprivileged user namespaces enabled;
+- warnings for: no `pasta`, cgroup v1, no writable `XDG_RUNTIME_DIR`, no
+  user D-Bus session, container storage on a Windows-mounted or network
+  filesystem, `docker` resolving to Podman, `DOCKER_HOST` pointing at Podman.
+
+What that does **not** establish is that containers run. `doctor` says so,
+and `tests/smoke/podman.sh` is the proof.
+
+**If the subordinate ID ranges are missing** (Debian's `adduser` normally
+creates them), add one range that overlaps no existing line, as root:
+
+```sh
+sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USER"
+podman system migrate
+```
+
+Check `/etc/subuid` and `/etc/subgid` first and pick a free range; Nexus and
+bootstrap never edit these files.
+
+**The user D-Bus session.** Without `$XDG_RUNTIME_DIR/bus`, Podman falls
+back to the cgroupfs manager with a warning, and image builds fail outright
+(`sd-bus call: Permission denied`). Installing `dbus-user-session` provides
+the socket from the next start of your systemd user manager on. That is not
+necessarily the next login: the user manager keeps running while any of your
+sessions remains (a tmux server, another SSH login) or, with lingering
+enabled, indefinitely. So after installing it, run
+`systemctl --user start dbus.socket` once (a runtime start of a unit the
+package already wires into `sockets.target`; nothing is enabled), then
+`nexus doctor`.
+
+**Docker stays Docker.** Podman and Docker are separate commands with
+separate storage. Nothing here installs `podman-docker`, aliases `docker`,
+sets `DOCKER_HOST`, touches Docker contexts or Docker Desktop's WSL
+integration, or enables a Podman API socket. Images are named in full
+(`docker.io/library/busybox:1.37`): Debian configures no search registries,
+so a short name is an error rather than a guess.
+
+**Verifying for real.**
+
+```sh
+tests/smoke/podman.sh          # 23 checks, about 30 seconds, needs the network
+```
+
+It pulls one small image, runs it without sudo, checks the user-namespace
+mapping, builds an image from a temporary Containerfile, bind-mounts a
+temporary directory, checks who owns files written by container root (you)
+and by a container user (a subordinate UID), resolves and fetches from the
+network, publishes a service on a loopback-only port, removes everything,
+and confirms that Docker's engine, context and running containers are as
+they were. It removes its containers, its built image, its temporary
+directory and the image it pulled (unless that was already there or
+`--keep-image` is given), and never prunes.
+
+**Limits.** Rootless Podman is not a sandbox policy. A container runs with
+your user's authority over anything you mount into it, shares the kernel,
+and has outbound network access by default. Published ports must name
+`127.0.0.1` explicitly; `-p 8080:80` listens on every interface. Deciding
+what an agent's container may mount, reach and spend is the factory's job.
+
+**Later: services.** Rootless containers can be run by the systemd user
+manager through Quadlet: a `name.container` file in
+`~/.config/containers/systemd/` becomes a `name.service` after
+`systemctl --user daemon-reload`, with restarts and logs handled by systemd.
+Services that must run without a login session need lingering
+(`loginctl enable-linger`), which is a deliberate, per-host decision. Nexus
+deploys no such units and changes no lingering or activation setting.
+
+### Passing a secret to a container
+
+```sh
+doppler run --project P --config C --only-secrets NAME -- \
+  podman run --rm --env NAME docker.io/library/busybox:1.37 sh -c '…'
+```
+
+`doppler run` puts the secret in the environment of `podman`; `--env NAME`
+(no value) copies that one variable into the container. The value is in no
+command line and no image layer, only the named variable is passed, and the
+Doppler token and `DOPPLER_*` variables stay outside the container.
+`tests/smoke/doppler.sh --container` checks each of those points.
+
+This is a working hand-over, not the factory's secret architecture. An
+environment variable is visible, for as long as the container exists, in
+`podman inspect` (the test confirms this), in `/proc/<pid>/environ` to your
+user and to root, to every process in the container and to anything it
+logs or dumps. Mounted secret files (`podman secret`, Doppler's `--mount`)
+narrow that; choosing between them is deferred to the factory.
+
+## Deploying to Skyforge
+
+Not done yet; nothing has contacted Skyforge. What its first run needs:
+
+1. `git clone` the repository, then
+   `./bootstrap.sh --identity skyforge --capabilities "common operator secrets containers"`
+   (or fewer). If `~/.config/nexus/host` already exists there, edit its
+   `capabilities =` line instead and run `./bootstrap.sh` without
+   `--capabilities`; a conflicting value is refused, not applied.
+2. Approve the printed `sudo` commands: the Debian packages, mise through
+   `extrepo`, and Doppler's repository (key checked against the pinned
+   checksum first; needs `curl`). This whole privileged path has run on no
+   machine yet: on WSL the packages were installed by hand with equivalent
+   commands (plus `--no-install-recommends`, see Containers).
+3. `systemctl --user start dbus.socket`, `nexus doctor`, then
+   `tests/smoke/podman.sh`.
+4. Doppler: **no personal `doppler login` on Skyforge.** It will host factory
+   workloads, so it gets no broadly authorized personal credential. Personal
+   Doppler administration stays on WSL. For functional verification,
+   Skyforge receives temporary, narrowly scoped, read-only access to
+   `nexus-b2-smoke / dev`, revoked afterwards. The existing write-and-verify
+   `tests/smoke/doppler.sh` is for the trusted WSL operator environment; a
+   read-only smoke mode for Skyforge may be added during that deployment.
+   Production services and agents later receive their own separately scoped
+   credentials through the factory's execution architecture.
+
+Differences to expect on a VPS, none of them verified:
+
+- **Subordinate IDs.** A user created by a provisioning tool rather than
+  `adduser` may have no `/etc/subuid` entry; `doctor` reports it and the
+  `usermod` command above fixes it.
+- **Login session.** Over SSH, `XDG_RUNTIME_DIR` and the user D-Bus session
+  come from `pam_systemd`; `sudo -u` or `su` without a login do not provide
+  them, and `doctor` warns. The D-Bus socket needs the user manager to pick
+  up `dbus-user-session` (step 3); a fresh SSH login alone is not enough
+  while another session or lingering keeps the manager running.
+- **No Docker** there, so the smoke test skips its Docker section.
+- **Hardening.** A sysctl that disables unprivileged user namespaces
+  (`kernel.unprivileged_userns_clone=0`, `user.max_user_namespaces=0`) stops
+  rootless Podman; `doctor` reports it. Loopback-only publishing matters more
+  on a public host.
+- **arm64** remains unexercised.
+
+Arch / Omarchy: the capability names and checks are distribution-neutral
+(`podman`, `newuidmap`, `/etc/subuid`), but package inspection and bootstrap
+are Debian-only, so packages there would be reported as "not verified".
+
 ## Recovering from a stopped sync
 
 Sync is not atomic. It stops at the first failing step and prints which steps
@@ -470,7 +788,9 @@ completed and which did not run. Every step is safe to repeat:
 ```sh
 tests/run-all.sh                 # static validation, then both suites; non-zero if anything fails
 tests/nexus-prompt-test.py       # prompt and transient prompt, 55 checks
-tests/nexus-cli-test.py          # CLI: sync, isolation, shells, operator, editor safety, update; 245 checks
+tests/nexus-cli-test.py          # CLI: sync, isolation, shells, operator, editor safety, update, capabilities, Doppler trust; 283 checks
+tests/smoke/podman.sh            # explicit: real rootless containers (not run by run-all.sh)
+tests/smoke/doppler.sh           # explicit: real Doppler access with a synthetic secret (not run by run-all.sh)
 ```
 
 Both use a throwaway HOME and write nothing outside a temporary directory.
@@ -483,6 +803,19 @@ hang-up, SIGKILL with an orphaned Neovim, recovery, uncommitted lockfile
 edits. One test runs the real LazyVim configuration in a second empty HOME,
 hangs up its first install part-way and recovers it. Static validation needs `shellcheck` and `shfmt`, which the operator
 capability provides.
+
+The capability tests use stand-in `podman` and `doppler` programs that record
+how they are called, which is how the suite shows that `status`, `doctor`
+and `sync` run nothing but the two version queries. The smoke scripts are the
+opposite: they exercise the real tools, need the network (and, for Doppler,
+your login), and are run by hand.
+
+Bootstrap's handling of Doppler's repository is tested against fixture APT
+trees through `bootstrap.sh --apt-root DIR`, a switch for tests only: it
+reads and writes APT files under `DIR` (owned by you rather than root), never
+uses sudo, never runs apt-get, and stops before the host file and sync, so it
+cannot install anything. The key fixture is Doppler's public key,
+`tests/fixtures/doppler-archive-keyring.asc`.
 
 ## Design decisions worth remembering
 
