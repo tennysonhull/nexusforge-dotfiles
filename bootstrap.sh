@@ -17,10 +17,13 @@
 # what a host enables, edit that file, then rerun this script.
 # It does not change the login shell, SSH, firewall or any other policy.
 #
-# Verified on Debian 13 under WSL, where the foundation is already present.
-# The path that installs packages, and mise through Debian's extrepo, on a
-# clean machine is implemented but NOT yet verified. Skyforge will be its
-# first real run.
+# Verified on Debian 13 under WSL, where the foundation was already present,
+# and on Skyforge (Debian 13, amd64), a clean machine: there the privileged
+# path ran for real and installed the packages, Doppler's repository and
+# mise through Debian's extrepo. On Skyforge the four containers packages
+# were installed by hand beforehand with --no-install-recommends (README:
+# Containers); this script skips what is present, and left to itself it
+# installs them with apt's default recommends.
 
 set -euo pipefail
 

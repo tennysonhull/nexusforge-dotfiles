@@ -2083,6 +2083,154 @@ esac
                 and not any(" set " in c for c in calls) for (x, calls, wrote), why in stopped.values()),
             {k: (v[0][0].returncode, v[0][0].stdout) for k, v in stopped.items()})
 
+    # The read-only smoke mode (for a host without the personal login).
+    rlog = fx.root / "smoke-ro.log"
+    rd = fx.root / "fake-smoke-ro"
+    rd.mkdir()
+    tok, canary = "dp.st.dev.SYNTHETICfixtureTOKEN", "nexus-b2-" + "ab12" * 12
+    (rd / "doppler").write_text(f"""#!/bin/sh
+printf '%s | token=%s project=%s\\n' "$*" "${{DOPPLER_TOKEN:+env}}" "${{DOPPLER_PROJECT:-none}}" >>"{rlog}"
+[ "$DOPPLER_TOKEN" = "{tok}" ] || exit 3
+dir=; prev=; for a in "$@"; do [ "$prev" = --config-dir ] && dir="$a"; prev="$a"; done
+# Like the real CLI: a small settings file appears in the config directory.
+if [ -n "$dir" ]; then
+  mkdir -p "$dir"; printf 'scoped: {{}}\\nversion-check: {{}}\\n' >"$dir/.doppler.yaml"
+  case "$FAKE_STORE" in
+  token) printf 'scoped:\\n    /:\\n        token: %s\\n' "$DOPPLER_TOKEN" >"$dir/.doppler.yaml" ;;
+  reference) printf 'scoped:\\n    /:\\n        token: secret-0000\\n' >"$dir/.doppler.yaml" ;;
+  fallback) mkdir -p "$dir/fallback"; echo x >"$dir/fallback/.secrets-abc.json" ;;
+  esac
+fi
+case "$*" in
+*--version*) echo v3.77.1 ;;
+*" me --json"*) printf '{{"type":"%s"}}\\n' "${{FAKE_TYPE:-service_token}}" ;;
+*" secrets get DOPPLER_PROJECT DOPPLER_CONFIG --json"*)
+  printf '{{"DOPPLER_PROJECT":{{"computed":"%s"}},"DOPPLER_CONFIG":{{"computed":"dev"}}}}\\n' "${{FAKE_PROJECT:-nexus-b2-smoke}}" ;;
+*" secrets --only-names --json"*) printf '%s\\n' "$FAKE_NAMES" ;;
+*" run --no-fallback --only-secrets NEXUS_B2_CANARY -- "*)
+  [ -n "$HTTPS_PROXY" ] && exit 1
+  [ -n "$FAKE_HANG" ] && sleep 30
+  while [ "$1" != -- ]; do shift; done; shift
+  # Like the real CLI: the child inherits doppler's environment (the token
+  # included) and gets the three reserved names besides what was asked for.
+  [ -n "$FAKE_EXTRA" ] && export "$FAKE_EXTRA=x"
+  export DOPPLER_PROJECT=nexus-b2-smoke DOPPLER_CONFIG=dev DOPPLER_ENVIRONMENT=dev
+  NEXUS_B2_CANARY="${{FAKE_VALUE:-{canary}}}" exec "$@" ;;
+*) echo "$*" >>"{mut}"; exit 99 ;;
+esac
+""")
+    (rd / "podman").write_text(f"""#!/bin/sh
+printf 'podman %s | token=%s names=%s\\n' "$*" "${{DOPPLER_TOKEN:+env}}" "$(env | grep -c '^DOPPLER_\\|^FAKE_')" >>"{rlog}"
+case "$1" in
+image) exit 0 ;;
+run) while [ "$1" != sh ]; do shift; done; exec env -i PATH="$PATH" NEXUS_B2_CANARY="$NEXUS_B2_CANARY" "$@" ;;
+*) exit 0 ;;
+esac
+""")
+    for f in ("doppler", "podman"):
+        (rd / f).chmod(0o755)
+    want = hashlib.sha256(canary.encode()).hexdigest()
+
+    def run_ro(*args, stdin=tok + "\n", **extra):
+        for f in (rlog, mut):
+            f.unlink(missing_ok=True)
+        tmp_ro = fx.root / "smoke-ro-tmp"
+        shutil.rmtree(tmp_ro, ignore_errors=True)
+        tmp_ro.mkdir()
+        env = fx.env(**{"PATH": f"{rd}:{os.path.dirname(jq or '/nonexistent')}:{BASE_PATH}", "TMPDIR": str(tmp_ro),
+                        "FAKE_NAMES": reserved + ',"NEXUS_B2_CANARY":{}}', **extra})
+        x = subprocess.run([str(smoke), "--read-only", *args], env=env, cwd=str(fx.root), input=stdin,
+                           capture_output=True, text=True, timeout=60)
+        calls = rlog.read_text().splitlines() if rlog.exists() else []
+        return x, calls, mut.exists() or bool(list(tmp_ro.iterdir())) or (Path(env["HOME"]) / ".doppler").exists()
+
+    x, calls, dirty = run_ro("--container", "--expect", want, DOPPLER_PROJECT="production")
+    R.show("read-only smoke mode against stand-in doppler and podman", x.stdout)
+    dcalls = [c for c in calls if not c.startswith("podman ")]
+    pcalls = [c for c in calls if c.startswith("podman ")]
+    R.check("read-only mode: token from standard input, target asked of Doppler, value checked by shape and fingerprint, container included",
+            jq is not None and x.returncode == 0 and "0 failed · read-only" in x.stdout
+            and "PASS  the token reaches exactly nexus-b2-smoke / dev" in x.stdout
+            and "PASS  the token can read NEXUS_B2_CANARY and nothing else" in x.stdout
+            and "PASS  its fingerprint is the one the write test printed" in x.stdout
+            and "PASS  the container process received the same value" in x.stdout
+            and "PASS  no DOPPLER_* variable, so no token, reached the container" in x.stdout, x.stdout + x.stderr)
+    R.check("read-only mode never writes or names a target: no set, no --project or --config, every fetch is --no-fallback for the canary alone",
+            dcalls and not any(w in c.split(" | ")[0] for c in dcalls for w in (" set", "--project", "--config ", "--fallback ", "download"))
+            and all(" run --no-fallback --only-secrets NEXUS_B2_CANARY -- " in c for c in dcalls if " run " in c)
+            and all("project=none" in c for c in dcalls), dcalls)
+    R.check("injection side and workload are told apart: the direct child has the token and the three reserved names, the sanitized workload has none of them",
+            "doppler run's direct child sees: DOPPLER_CONFIG DOPPLER_ENVIRONMENT DOPPLER_PROJECT DOPPLER_TOKEN" in x.stdout
+            and "credential DOPPLER_TOKEN: yes" in x.stdout
+            and "PASS  on the injection side there is nothing beyond the token and Doppler's three reserved names" in x.stdout
+            and "PASS  the workload's environment holds NEXUS_B2_CANARY and ordinary variables only" in x.stdout
+            and "PASS  the workload saw no DOPPLER_* variable" in x.stdout
+            and any(c.startswith("podman run ") for c in pcalls)
+            and all(c.endswith("token= names=0") for c in pcalls if c.startswith("podman run ")), (x.stdout, pcalls))
+    R.check("read-only mode: the token is in no argument or output, the CLI's settings file is accepted as holding no credential, and nothing is left behind",
+            tok not in "\n".join(calls) and tok not in x.stdout + x.stderr and canary not in x.stdout + x.stderr
+            and all("token=env" in c and "--config-dir " in c for c in dcalls)
+            and "PASS  the CLI's temporary state is a private directory" in x.stdout
+            and "PASS  it holds no fallback copy and nothing else besides the CLI's settings file" in x.stdout
+            and "PASS  the settings file holds no credential" in x.stdout
+            and "PASS  the temporary state is removed" in x.stdout and not dirty, (calls, dirty))
+    refused = {
+        "nothing on standard input": run_ro(stdin=""),
+        "a personal token": run_ro(stdin="dp.pt.SYNTHETICpersonal\n"),
+        "DOPPLER_TOKEN in the environment": run_ro(DOPPLER_TOKEN=tok),
+        "--project": run_ro("--project", "prod"),
+        "a malformed --expect": run_ro("--expect", "abc"),
+    }
+    R.check("read-only mode refuses a missing or non-service token, an inherited token and a redirected target before doppler is called (exit 2)",
+            all(x.returncode == 2 and not calls and not dirty for x, calls, dirty in refused.values())
+            and subprocess.run([str(smoke), "--expect", want], env=fx.env(), capture_output=True, text=True).returncode == 2,
+            {k: (v[0].returncode, v[0].stderr, v[1]) for k, v in refused.items()})
+    halted = {
+        "another project": (run_ro(FAKE_PROJECT="production"), "it reaches: production/dev"),
+        "other secrets readable": (run_ro(FAKE_NAMES=reserved + ',"NEXUS_B2_CANARY":{},"DATABASE_URL":{}}'), "unexpected names: DATABASE_URL"),
+        "no canary yet": (run_ro(FAKE_NAMES=reserved + "}"), "does not exist yet"),
+        "a personal credential": (run_ro(FAKE_TYPE="cli"), "is a personal one"),
+    }
+    R.check("read-only mode stops before retrieving the value when the token reaches another target, other secrets, or is personal",
+            all(x.returncode == 1 and why in x.stdout and "stopped before retrieving the value" in x.stdout
+                and not any(" run " in c for c in calls) and not dirty for (x, calls, dirty), why in halted.values()),
+            {k: (v[0][0].returncode, v[0][0].stdout) for k, v in halted.items()})
+    wrong = {
+        "fingerprint": (run_ro("--expect", "0" * 64), "FAIL  its fingerprint differs from --expect"),
+        "shape": (run_ro(FAKE_VALUE="hunter2"), "FAIL  the value does not look like the write test's synthetic value"),
+        "another DOPPLER_ name handed on": (run_ro(FAKE_EXTRA="DOPPLER_API_HOST"),
+                                            "FAIL  doppler run handed on DOPPLER_* names that are neither the token nor reserved metadata\n        DOPPLER_API_HOST"),
+        "token stored in the settings file": (run_ro(FAKE_STORE="token"), "FAIL  the CLI stored a credential in its temporary state"),
+        "a keyring reference stored": (run_ro(FAKE_STORE="reference"), "FAIL  the CLI stored a credential in its temporary state"),
+        "a fallback copy": (run_ro(FAKE_STORE="fallback"),
+                            "FAIL  the CLI left unexpected files in its temporary state (a fallback copy?)\n        fallback fallback/.secrets-abc.json"),
+    }
+    R.check("read-only mode fails on a wrong fingerprint or shape, an unexpected DOPPLER_* name, a stored credential or a fallback copy; it reports them and still cleans up",
+            all(x.returncode == 1 and why in x.stdout and not dirty and "hunter2" not in x.stdout and tok not in x.stdout
+                and "PASS  the temporary state is removed" in x.stdout for (x, calls, dirty), why in wrong.values())
+            and "PASS  the workload saw no DOPPLER_* variable" in wrong["another DOPPLER_ name handed on"][0][0].stdout,
+            {k: (v[0][0].returncode, v[0][2], v[0][0].stdout) for k, v in wrong.items()})
+    # Terminated in the middle of a fetch: the temporary state still goes.
+    tmp_ro = fx.root / "smoke-ro-tmp"
+    shutil.rmtree(tmp_ro, ignore_errors=True)
+    tmp_ro.mkdir()
+    rlog.unlink(missing_ok=True)
+    env = fx.env(**{"PATH": f"{rd}:{os.path.dirname(jq or '/nonexistent')}:{BASE_PATH}", "TMPDIR": str(tmp_ro),
+                    "FAKE_NAMES": reserved + ',"NEXUS_B2_CANARY":{}}', "FAKE_HANG": "1"})
+    pr = subprocess.Popen([str(smoke), "--read-only"], env=env, cwd=str(fx.root), stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    pr.stdin.write(tok + "\n")
+    pr.stdin.close()
+    deadline = time.time() + 30
+    while time.time() < deadline and not (rlog.exists() and " run " in rlog.read_text()):
+        time.sleep(0.1)
+    existed = bool(list(tmp_ro.iterdir()))
+    os.killpg(pr.pid, signal.SIGTERM)
+    out = pr.stdout.read()
+    rc = pr.wait(timeout=30)
+    R.check("read-only mode terminated during a fetch: exit 130 and its temporary state is removed",
+            existed and rc == 130 and not list(tmp_ro.iterdir()) and tok not in out, (existed, rc, list(tmp_ro.iterdir()), out))
+
 
 def test_bootstrap(fx, R):
     """bootstrap.sh plans without changing anything and delegates to nexus."""
@@ -2158,6 +2306,11 @@ def main():
     ap.add_argument("-k", dest="pattern", default="")
     ap.add_argument("--keep", action="store_true", help="keep the temporary directory")
     args = ap.parse_args()
+
+    # The fixtures stand in for root-owned system files (apt sources, keys),
+    # which bootstrap refuses when group-writable. Create them the way root
+    # does, whatever this user's umask is (002 on a host with per-user groups).
+    os.umask(0o022)
 
     for tool in ("bash", "zsh", "git", "stow", "mise"):
         if not shutil.which(tool, path=BASE_PATH):

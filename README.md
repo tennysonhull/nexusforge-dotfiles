@@ -8,7 +8,7 @@ source, GNU Stow deploys configuration, mise installs pinned tools, apt
 provides the system foundation. The `nexus` command ties them together and
 adds nothing those tools already do.
 
-Status: milestone **B2**, version 0.3.0 (common, operator, secrets and containers capabilities, Debian on WSL). See
+Status: milestone **C**, version 0.3.1 (common, operator, secrets and containers capabilities; Debian on WSL and on the Skyforge VPS). See
 [Current limitations](#current-limitations).
 
 ## What it owns
@@ -64,7 +64,7 @@ by you.
 | Environment | State |
 |---|---|
 | Debian 13 on WSL2 | in use, verified |
-| Debian 13, clean install / Skyforge | bootstrap path written, **not yet verified**; Skyforge will be the first independent deployment; see [Deploying to Skyforge](#deploying-to-skyforge) |
+| Debian 13, clean install (Skyforge VPS, amd64) | deployed and verified at milestone C, including the privileged bootstrap path; see [Deploying to Skyforge](#deploying-to-skyforge) |
 | Arch / Omarchy | not started |
 | arm64 | lockfile entries exist, **never executed** |
 
@@ -593,8 +593,63 @@ that value (compared by checksum, never printed), shows that the same
 command fails when Doppler is unreachable, and shows that a run which allows
 a fallback file succeeds offline. Its fallback file lives in a temporary
 directory that is removed; the CLI also leaves one small, non-secret
-`.metadata-*.json` in `~/.doppler/fallback/`. Skyforge gets a separate,
-read-only smoke test later (milestone C), not this one.
+`.metadata-*.json` in `~/.doppler/fallback/`. It ends by printing the
+value's sha256 fingerprint, which is safe to show.
+
+**Verifying on a host without your login (read-only mode).** Skyforge and
+other hosts that will run factory workloads get no personal login. They are
+checked with a temporary read-only service token for the same fixed target,
+created on WSL and revoked when the test is done:
+
+```sh
+# on WSL
+doppler configs tokens create skyforge-smoke --project nexus-b2-smoke \
+  --config dev --access read --max-age 1h --plain
+# on the other host: type or paste the token at the prompt (it is not shown)
+tests/smoke/doppler.sh --read-only --container --expect FINGERPRINT   # 21 checks
+# on WSL again
+doppler configs tokens revoke --project nexus-b2-smoke --config dev TOKEN
+```
+
+This mode never writes. The token is read from standard input and given to
+the `doppler` process in its environment only (no argument, file or
+keyring). A service
+token decides the project and config by itself, whatever `--project` and
+`--config` say, so none are passed: the test asks Doppler which project and
+config the token reaches and stops, before retrieving anything, unless they
+are `nexus-b2-smoke` / `dev` and the only readable name besides Doppler's
+reserved ones is the canary. It then fetches only the canary with
+`--no-fallback`, into a workload process and (with `--container`) a
+disposable rootless container, which check its shape and print only its
+checksum; `--expect` compares that with the fingerprint from the write test.
+The same fetch must fail with Doppler unreachable. The token's access level
+is not tested, since that would mean attempting a write: create it with
+`--access read`.
+
+*Injection process and workload.* `doppler run` is the trusted injection
+process. Whatever it starts directly inherits its whole environment, so,
+when the token came from `DOPPLER_TOKEN`, the token too; and Doppler always
+adds its reserved `DOPPLER_PROJECT`, `DOPPLER_CONFIG` and
+`DOPPLER_ENVIRONMENT`, also with `--only-secrets`. Those three are
+metadata, not credentials, but a workload has no use for any of it. The test
+therefore never starts the workload directly: a small sanitizing step runs
+first, keeps the canary and a short list of ordinary variables (`PATH`,
+`HOME`, locale, terminal, the user session) and removes everything else
+before `exec`. The test reports both sides by name: what the direct child
+sees (the token and the three reserved names, and nothing else, or it
+fails), and that the workload and the container see no `DOPPLER_*` name at
+all. No value passes through a command argument. Anything that starts real
+workloads from a token in the environment needs the same step; a token kept
+in a file or keyring is not inherited, but the three reserved names still
+are.
+
+*Temporary state.* The CLI gets a private temporary directory (mode 700) as
+its configuration directory. It writes its usual small settings file there
+(`.doppler.yaml`: empty scopes and version-check data). The test requires
+that file to hold no credential, that nothing else is there (no fallback
+copy), that `~/.doppler` is unchanged (absent, on such a host), and that the
+directory is gone at the end; the same cleanup runs after a failure, Ctrl-C
+or termination.
 
 ## Containers (rootless Podman)
 
@@ -715,7 +770,29 @@ narrow that; choosing between them is deferred to the factory.
 
 ## Deploying to Skyforge
 
-Not done yet; nothing has contacted Skyforge. What its first run needs:
+Done at milestone C: Skyforge (Debian 13, amd64) runs the Workbench with all
+four capabilities. Verified there, on the real host:
+
+- the privileged bootstrap path, run by the owner: Debian packages,
+  Doppler's repository (key matched the pinned checksum) and mise through
+  `extrepo`, with no upgrades or removals;
+- `nexus status`, `doctor` and `sync --dry-run`, interactive Bash and Zsh
+  with the amber `skyforge` identity, a headless Neovim start and tmux;
+- the regression suite (55 prompt and 291 CLI checks);
+- rootless Podman: `tests/smoke/podman.sh`, 18 of 18;
+- scoped read-only Doppler access and the hand-over into a container:
+  `tests/smoke/doppler.sh --read-only --container`, 21 of 21, with a
+  temporary read-only service token that was revoked afterwards.
+
+The host's security configuration was compared before and after and is
+unchanged: SSH server configuration, authorized keys, accounts and groups,
+subordinate IDs, unattended-upgrades settings, the ssh, Tailscale, ufw and
+unattended-upgrades services, the listening sockets, password-protected
+sudo, the login shell and lingering (off). Only the Doppler and mise apt
+sources were added. Not verified: clipboard through tmux over SSH, an
+optional manual check.
+
+What a first run needs:
 
 1. `git clone` the repository, then
    `./bootstrap.sh --identity skyforge --capabilities "common operator secrets containers"`
@@ -724,22 +801,25 @@ Not done yet; nothing has contacted Skyforge. What its first run needs:
    `--capabilities`; a conflicting value is refused, not applied.
 2. Approve the printed `sudo` commands: the Debian packages, mise through
    `extrepo`, and Doppler's repository (key checked against the pinned
-   checksum first; needs `curl`). This whole privileged path has run on no
-   machine yet: on WSL the packages were installed by hand with equivalent
-   commands (plus `--no-install-recommends`, see Containers).
+   checksum first; needs `curl`). Skyforge was the first real run of this
+   path. To keep Podman minimal as on WSL, install its four packages
+   yourself first with `--no-install-recommends` (see Containers);
+   bootstrap then skips them. Left to bootstrap, apt's recommends arrive
+   too (on Skyforge that would have been 151 packages, `nftables`,
+   `buildah` and `criu` among them).
 3. `systemctl --user start dbus.socket`, `nexus doctor`, then
    `tests/smoke/podman.sh`.
 4. Doppler: **no personal `doppler login` on Skyforge.** It will host factory
    workloads, so it gets no broadly authorized personal credential. Personal
    Doppler administration stays on WSL. For functional verification,
    Skyforge receives temporary, narrowly scoped, read-only access to
-   `nexus-b2-smoke / dev`, revoked afterwards. The existing write-and-verify
-   `tests/smoke/doppler.sh` is for the trusted WSL operator environment; a
-   read-only smoke mode for Skyforge may be added during that deployment.
+   `nexus-b2-smoke / dev`, revoked afterwards, and runs
+   `tests/smoke/doppler.sh --read-only --container` (see Secrets). The
+   write-and-verify mode is for the trusted WSL operator environment only.
    Production services and agents later receive their own separately scoped
    credentials through the factory's execution architecture.
 
-Differences to expect on a VPS, none of them verified:
+Differences from WSL, as found on Skyforge unless marked otherwise:
 
 - **Subordinate IDs.** A user created by a provisioning tool rather than
   `adduser` may have no `/etc/subuid` entry; `doctor` reports it and the
@@ -749,7 +829,15 @@ Differences to expect on a VPS, none of them verified:
   them, and `doctor` warns. The D-Bus socket needs the user manager to pick
   up `dbus-user-session` (step 3); a fresh SSH login alone is not enough
   while another session or lingering keeps the manager running.
-- **No Docker** there, so the smoke test skips its Docker section.
+- **No Docker** there, so the smoke test skips its Docker section (18
+  checks instead of 23).
+- **umask 002.** Debian gives a user with a private group umask 002 over
+  SSH. The Workbench is unaffected; the test harness sets 022 for its
+  stand-in system files, which bootstrap rightly refuses when
+  group-writable.
+- **Running the tests.** Run `tests/run-all.sh` from an interactive shell
+  (mise activated). With only mise's shim directory on `PATH`, the prompt
+  suite's throwaway home cannot resolve the tools and fails.
 - **Hardening.** A sysctl that disables unprivileged user namespaces
   (`kernel.unprivileged_userns_clone=0`, `user.max_user_namespaces=0`) stops
   rootless Podman; `doctor` reports it. Loopback-only publishing matters more
@@ -788,7 +876,7 @@ completed and which did not run. Every step is safe to repeat:
 ```sh
 tests/run-all.sh                 # static validation, then both suites; non-zero if anything fails
 tests/nexus-prompt-test.py       # prompt and transient prompt, 55 checks
-tests/nexus-cli-test.py          # CLI: sync, isolation, shells, operator, editor safety, update, capabilities, Doppler trust; 283 checks
+tests/nexus-cli-test.py          # CLI: sync, isolation, shells, operator, editor safety, update, capabilities, Doppler trust, read-only smoke mode; 291 checks
 tests/smoke/podman.sh            # explicit: real rootless containers (not run by run-all.sh)
 tests/smoke/doppler.sh           # explicit: real Doppler access with a synthetic secret (not run by run-all.sh)
 ```
@@ -851,10 +939,14 @@ cannot install anything. The key fixture is Doppler's public key,
 - Mason packages, language servers and Tree-sitter parser builds are not
   version-locked.
 - The GitHub CLI stays apt-owned, with its credential helper.
-- The clean-machine bootstrap (apt packages, mise through Debian's `extrepo`)
-  has never run for real, and no arm64 machine has executed the arm64 lock
-  entries. Both are acknowledged gaps; Skyforge will be the first independent
-  check. Nothing has been deployed there.
+- The clean-machine bootstrap has run for real once, on Skyforge (amd64),
+  with the containers packages preinstalled by hand; its own installation of
+  those four packages, with apt's default recommends, has not been
+  exercised. No arm64 machine has executed the arm64 lock entries.
+- Lingering is off on Skyforge, so user services there stop at logout; and a
+  secret injected through the environment stays visible to `podman inspect`.
+  Both are left to the factory design.
+- Clipboard behaviour through tmux over SSH is unverified.
 - `nexus` requires mise 2026.12.1 or newer, the only release it has been
   validated with; an older one is reported, not worked around.
 - mise itself is updated by apt, not by Nexus, so its version can differ

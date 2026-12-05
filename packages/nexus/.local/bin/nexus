@@ -19,7 +19,7 @@
 
 set -uo pipefail
 
-NEXUS_VERSION="0.3.0"
+NEXUS_VERSION="0.3.1"
 
 # Oldest mise this program was validated with. It relies on `mise lock`,
 # `install --locked`, `.local.toml` lockfile separation and the column layout
